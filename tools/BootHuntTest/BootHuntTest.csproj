@@ -1,0 +1,6 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- 범인 찾기(BootHunt.cs) 회귀 시험: 실제 코드를 가짜 Windows 환경에 붙여 '체크한 것 켜기' 등을 돌려 봄.
+       실행: dotnet run (이 폴더에서). 리눅스·윈도우 어디서든 되고 통과하면 0 으로 끝남 -->
+  <PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net8.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings><Nullable>disable</Nullable><LangVersion>latest</LangVersion><NoWarn>CS8632;CS1998;CS0067</NoWarn></PropertyGroup>
+  <ItemGroup><Compile Include="..\..\Services\BootHunt.cs" /></ItemGroup>
+</Project>

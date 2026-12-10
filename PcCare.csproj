@@ -73,7 +73,7 @@
     <EmbeddedResource Include="CHANGELOG.md" LogicalName="CHANGELOG.md" />
     <EmbeddedResource Include="Assets\app.ico" LogicalName="app.ico" />
     <None Remove="docs\**;samples\**;dist\**" />
-    <Compile Remove="samples\**;dist\**" />
+    <Compile Remove="samples\**;dist\**;tools\**" />
   </ItemGroup>
 
 </Project>
