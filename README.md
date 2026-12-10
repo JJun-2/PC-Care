@@ -106,3 +106,7 @@ build.bat 1.4.0        (Windows, .NET 8 SDK 필요)
 - 사용 기록: `%APPDATA%\PcCare\usage.json` (PC 밖으로 보내지 않음)
 - 로그: `%APPDATA%\PcCare\logs`
 - 추가 기능: `%APPDATA%\PcCare\Plugins`
+
+## 라이선스
+
+Copyright (c) 2026 JJun-2 (Made By J). All rights reserved. 소스는 자동 업데이트 확인을 위해 공개되어 있으며, 허락 없는 복사·수정·재배포는 금지입니다. 자세한 내용은 [LICENSE](LICENSE) 를 보세요.

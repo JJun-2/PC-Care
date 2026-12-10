@@ -1,0 +1,15 @@
+# 빌드 결과·작업 찌꺼기 (내 PC 경로가 들어 있어 올리지 않음)
+bin/
+obj/
+dist/
+release/
+*.user
+*.bak
+*.log
+.vs/
+# 열쇠·개인 설정 (실수로 올리지 않게)
+*.pem
+*.pfx
+*.key
+*.snk
+.env
