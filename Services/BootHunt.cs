@@ -57,6 +57,7 @@ public sealed class BootHunt
     {
         H = h;
         try { if (File.Exists(PathOf)) State = JsonSerializer.Deserialize<HuntState>(File.ReadAllText(PathOf)) ?? new(); } catch { State = new(); }
+        Enrich(State.All); // 예전 버전(v1.26.7)이 모은 목록은 '하는 일'·'멈춤 의심'이 비어 있음 → 채움
     }
 
     void Save() { try { File.WriteAllText(PathOf, JsonSerializer.Serialize(State, new JsonSerializerOptions { WriteIndented = true })); } catch { } Changed?.Invoke(); }
@@ -92,6 +93,21 @@ public sealed class BootHunt
         };
     }
 
+    /// <summary>목록 항목에 하는 일·멈춤 의심 채우기 (예전 이름 앞의 '예약 작업: '·'시작 프로그램: ' 도 뗌)</summary>
+    static void Enrich(List<HuntItem> list)
+    {
+        foreach (var i in list)
+        {
+            foreach (var pre in new[] { "예약 작업: ", "시작 프로그램: " })
+                if (i.Name.StartsWith(pre)) i.Name = i.Name[pre.Length..];
+            if (i.Kind == "pccare") { if (i.Role.Length == 0) { i.Role = "PC Care 의 자동 정리·감시·동기화·광고 창 감시"; i.RiskWhy = "부팅 직후 여러 가지를 확인합니다. 후보에서 빼지 않고 같이 시험합니다."; } continue; }
+            if (i.Role.Length > 0) continue;
+            var info = ProgramKb.Of(i.Name, i.Company, i.Location);
+            i.Role = info.Role.Length > 0 ? info.Role : i.Kind switch { "svc" => "서비스 (뒤에서 늘 도는 프로그램)", "task" => "예약 작업 (켜질 때 실행)", _ => "시작 프로그램 (로그인하면 실행)" };
+            i.Risk = info.Risk; i.RiskWhy = info.RiskWhy;
+        }
+    }
+
     /// <summary>바꾸지 않고 목록만 불러오기 (화면에 보여 주려고). 진행 중이면 지금 목록 그대로</summary>
     public async Task<List<HuntItem>> PreviewAsync()
     {
@@ -107,7 +123,16 @@ public sealed class BootHunt
     public async Task<string> ManualAsync(IEnumerable<string> keys, bool off)
     {
         if (!SysInfo.IsAdmin) return "관리자 권한이 필요합니다.";
-        if (State.Active && State.Phase != "manual") return "자동 범인 찾기 중입니다. 먼저 '그만두고 모두 원래대로'를 누르세요.";
+        string switched = "";
+        if (State.Active && State.Phase != "manual")
+        {
+            // 예전엔 여기서 거절해서 '체크한 것 켜기'가 아무것도 안 했음 → 자동을 멈추고 직접 고른 모드로 바꿈 (지금 꺼진 것은 꺼진 채로)
+            var offNow = State.All.Where(i => !i.Protected && !Enabled(Key(i))).Select(Key).ToList();
+            State.Phase = "manual"; State.ManualOff = offNow; State.TestBoot = null; State.Passed = false;
+            _passTimer?.Stop();
+            switched = "자동 범인 찾기를 멈추고 직접 고르기로 바꿨습니다. ";
+            Note("자동 범인 찾기 → 직접 고르기로 바꿈 (꺼 둔 것 " + offNow.Count + "개는 그대로)");
+        }
         if (State.All.Count == 0) await PreviewAsync();
         if (!State.Active) { State.Active = true; State.Phase = "manual"; State.ManualOff = new(); State.Started = DateTime.Now; State.Culprit = ""; State.Conclusion = ""; }
         int n = 0; var failed = new List<string>();
@@ -117,15 +142,16 @@ public sealed class BootHunt
             if (i == null) continue;
             if (await SetAsync(i, !off))
             {
+                if (i.Kind == "svc") await Shell.Run("sc.exe", $"{(off ? "stop" : "start")} \"{i.Id}\"");
                 if (off) { if (!State.ManualOff.Contains(k)) State.ManualOff.Add(k); } else State.ManualOff.Remove(k);
                 n++;
             }
-            else if (off) { i.Protected = true; failed.Add(i.Name); }
+            else { if (off) i.Protected = true; failed.Add(i.Name); }
         }
-        if (State.ManualOff.Count == 0 && off == false) { State.Active = false; State.Phase = ""; }
+        if (State.ManualOff.Count == 0 && off == false) { State.Active = false; State.Phase = ""; } // 모두 켰으면 끝
         Note($"직접: {n}개 {(off ? "끔" : "켬")}" + (failed.Count > 0 ? $" · 끄지 못함 {failed.Count}개: {string.Join(", ", failed.Take(4))}" : ""));
         Save();
-        return $"{n}개를 {(off ? "껐습니다" : "켰습니다")}. 다음에 PC 를 켤 때부터 적용됩니다." + (failed.Count > 0 ? $" 끄지 못한 것 {failed.Count}개는 그 프로그램이 스스로 막고 있습니다 (자체 보호)." : "");
+        return switched + $"{n}개를 {(off ? "껐습니다" : "켰습니다")}. 다음에 PC 를 켤 때부터 적용됩니다 (서비스는 지금도 바로 {(off ? "멈춤" : "켬")})." + (failed.Count > 0 ? (off ? $" 끄지 못한 것 {failed.Count}개는 그 프로그램이 스스로 막고 있습니다 (자체 보호)." : $" 켜지 못한 것 {failed.Count}개: {string.Join(", ", failed.Take(3))} (프로그램이 지워졌거나 위치가 바뀜)") : "");
     }
 
     // ------------------------------------------------------------ 시작·끝
@@ -152,6 +178,8 @@ public sealed class BootHunt
     /// <summary>그만두고 모두 원래대로 (범인을 찾았으면 범인만 계속 끈 채로 둘 수 있음)</summary>
     public async Task<string> StopAsync(bool keepCulpritOff)
     {
+        if (keepCulpritOff && State.Culprit.Length == 0)
+            return "아직 범인을 찾지 못했습니다. 끝내려면 '그만두고 모두 원래대로'를 누르세요 (꺼 둔 것을 모두 다시 켬).";
         if (!State.Active && State.All.Count == 0) return "진행 중인 범인 찾기가 없습니다.";
         var keepOff = keepCulpritOff && State.Culprit.Length > 0 ? State.Culprit : null;
         if (!keepCulpritOff) State.Culprit = ""; // '모두 원래대로' = 범인 표시도 지움 (PC Care 자동 기능도 다시 켜짐)

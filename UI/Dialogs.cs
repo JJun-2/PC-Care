@@ -271,19 +271,8 @@ public sealed class LaunchEditDialog : DarkDialog
 /// <summary>사양 맞춤 설정 미리보기</summary>
 public sealed class SpecApplyDialog : DarkDialog
 {
-    readonly List<(SpecChange c, ListViewItem it)> _rows = new();
-    /// <summary>체크한(적용할) 항목</summary>
-    public List<SpecChange> Chosen => _chosenSnap ?? _rows.Where(r => !r.c.Locked && r.it.Checked).Select(r => r.c).ToList();
-    /// <summary>이번에 보여 준 항목 중 체크를 뺀 것의 이름 (다음 검사 때도 빼 둠)</summary>
-    public List<string> UncheckedTitles => _uncheckedSnap ?? _rows.Where(r => !r.c.Locked && !r.it.Checked).Select(r => r.c.Title).ToList();
-    // 창이 닫히기 전(목록이 살아 있을 때) 눌린 시점의 선택을 복사해 둠
-    List<SpecChange> _chosenSnap; List<string> _uncheckedSnap;
-    /// <summary>이번에 보여 준 항목 이름 전부</summary>
-    public List<string> ShownTitles => _rows.Select(r => r.c.Title).ToList();
-
-    public SpecApplyDialog(PcSpec spec, List<SpecChange> changes, ISet<string> skipped = null) : base("사양에 맞게 설정하기", 620)
+    public SpecApplyDialog(PcSpec spec, List<SpecChange> changes) : base("사양에 맞게 설정하기", 620)
     {
-        skipped ??= new HashSet<string>();
         Body.Add(Theme.Lbl($"이 PC 는 {spec.TierName} 입니다", Theme.Title));
         Body.Add(Theme.Note(string.Join(" · ", spec.TierReasons)));
         if (changes.Count == 0)
@@ -292,43 +281,18 @@ public sealed class SpecApplyDialog : DarkDialog
             AddButton("닫기", DialogResult.Cancel, true);
             return;
         }
-        Body.Add(Theme.Lbl("적용할 것에 체크하세요 (체크를 뺀 항목은 다음에 다시 검사해도 빠진 채로 둡니다):"));
-        var list = new DarkList(("항목", 260), ("지금", 110), ("바뀜", 160)) { Height = Theme.S(Math.Min(320, 34 + changes.Count * 26)), CheckBoxes = true };
-        FlatBtn apply = null;
-        // 체크 상태 변화에는 창이 완전히 뜬 뒤(Shown)부터만 반응: 창이 만들어지는 중에는 목록 항목이 아직 다 만들어지지 않아
-        // 그때 항목의 체크 상태를 읽으면 "'-1' 은 'index' 에 사용할 수 없습니다" 오류가 남
-        bool ready = false;
+        Body.Add(Theme.Lbl("아래처럼 바뀝니다:"));
+        var list = new DarkList(("항목", 260), ("지금", 110), ("바뀜", 160)) { Height = Theme.S(Math.Min(320, 34 + changes.Count * 26)) };
         foreach (var c in changes)
         {
             var it = new ListViewItem(new[] { c.Title, c.From, c.Locked ? "잠금 - 그대로 둠" : c.To });
             if (c.Locked) it.ForeColor = Theme.Sub;
             list.Items.Add(it);
-            _rows.Add((c, it));
         }
-        // 시작 체크 상태는 항목을 다 넣은 뒤에 한 번에 (넣는 도중에는 이벤트가 없도록)
-        foreach (var (c, it) in _rows) it.Checked = !c.Locked && !skipped.Contains(c.Title);
-        void UpdateBtn()
-        {
-            if (!ready || apply == null) return;
-            try { int n = Chosen.Count; apply.Text = $"{n}개 적용"; apply.Enabled = n > 0; apply.Invalidate(); }
-            catch (Exception ex) { Log.Error("사양 맞춤 창 갱신", ex); }
-        }
-        list.ItemCheck += (_, e) =>
-        {
-            if (!ready) return;
-            try { var row = _rows.FirstOrDefault(r => r.it.Index == e.Index); if (row.c != null && row.c.Locked) e.NewValue = e.CurrentValue; }   // 잠근 항목은 체크 못 함
-            catch (Exception ex) { Log.Error("사양 맞춤 체크", ex); }
-        };
-        list.ItemChecked += (_, _) => UpdateBtn();
-        Shown += (_, _) => { ready = true; UpdateBtn(); };
         Body.Add(list);
-        Body.Add(Theme.Note("'내 설정 유지'로 잠근 항목은 바꾸지 않습니다. 바뀐 Windows 설정은 '설정 점검'에서 원래대로 되돌릴 수 있습니다. 이 선택은 이 PC 설정에만 저장됩니다."));
+        Body.Add(Theme.Note("'내 설정 유지'로 잠근 항목은 바꾸지 않습니다. 바뀐 Windows 설정은 '설정 점검'에서 원래대로 되돌릴 수 있습니다."));
         AddButton("취소", DialogResult.Cancel);
-        apply = AddButton($"{_rows.Count(r => !r.c.Locked && !skipped.Contains(r.c.Title))}개 적용", DialogResult.OK, true, () =>
-        {
-            _chosenSnap = _rows.Where(r => !r.c.Locked && r.it.Checked).Select(r => r.c).ToList();
-            _uncheckedSnap = _rows.Where(r => !r.c.Locked && !r.it.Checked).Select(r => r.c.Title).ToList();
-        });
+        AddButton($"{changes.Count(c => !c.Locked)}개 적용", DialogResult.OK, true);
     }
 }
 

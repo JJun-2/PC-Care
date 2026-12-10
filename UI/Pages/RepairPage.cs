@@ -98,6 +98,12 @@ public sealed class RepairPage : Page
                 huntRes.Text = await H.Hunt.StartAsync(m => BeginInvoke(new Action(() => { huntRes.Text = m; Relayout(); })));
                 ShowHunt();
             }, true, "\uE721"),
+            Theme.Btn("모두 끄고 직접 켜 보기", async (_, _) =>
+            {
+                if (H.Hunt.State.All.Count == 0) await H.Hunt.PreviewAsync();
+                if (!DarkDialog.Confirm(Owner, "모두 끄고 직접 켜 보기", "목록의 프로그램을 모두 끄고(자동 범인 찾기 없이), 그 뒤로는 체크한 것만 '체크한 것 켜기'로 하나씩 켜 보며 확인합니다.\n'그만두고 모두 원래대로'를 누르기 전까지는 꺼 둔 것이 그대로 꺼져 있습니다. 시작할까요?")) return;
+                huntRes.Text = await H.Hunt.ManualAsync(H.Hunt.State.All.Select(BootHunt.Key), true); ShowHunt();
+            }, false, "\uE711"),
             Theme.Btn("체크한 것 끄기", async (_, _) => { var k = Checked(); if (k.Count == 0) { huntRes.Text = "먼저 끌 것에 체크하세요."; Relayout(); return; } huntRes.Text = await H.Hunt.ManualAsync(k, true); ShowHunt(); }, false, "\uE711"),
             Theme.Btn("체크한 것 켜기", async (_, _) => { var k = Checked(); if (k.Count == 0) { huntRes.Text = "먼저 켤 것에 체크하세요."; Relayout(); return; } huntRes.Text = await H.Hunt.ManualAsync(k, false); ShowHunt(); }, false, "\uE73E")));
         hunt.Add(Theme.Row(

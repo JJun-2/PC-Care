@@ -132,9 +132,22 @@ public sealed class MovePage : Page
             if (!DarkDialog.Confirm(Owner, "최대 절전 끄기", "최대 절전 모드와 빠른 시작을 끄고 hiberfil.sys 를 지웁니다. 노트북에서 최대 절전을 쓰신다면 하지 마세요. 진행할까요?")) return;
             Run(hb, async () => { await Shell.Run("powercfg.exe", "/h off"); return "최대 절전 파일을 껐습니다. 되돌리려면 관리자 명령 프롬프트에서 powercfg /h on"; }, other);
         };
-        c4.Add(Theme.Row(hb,
+        var wu = Theme.Btn("Windows 업데이트 찌꺼기 정리", null, false, "\uE895");
+        wu.Tip = "설치가 끝난 업데이트의 옛 구성요소를 정리합니다 (DISM). 5~20분, 관리자 권한 필요.";
+        wu.Click += (_, _) =>
+        {
+            if (!SysInfo.IsAdmin) { other.Text = "관리자 모드에서 해 주세요."; other.ForeColor = Theme.Warn; Relayout(); return; }
+            Run(wu, async () =>
+            {
+                long before = new DriveInfo(SysInfo.SystemDrive).AvailableFreeSpace;
+                await Shell.Run("DISM.exe", "/Online /Cleanup-Image /StartComponentCleanup");
+                long after = new DriveInfo(SysInfo.SystemDrive).AvailableFreeSpace;
+                return $"정리 끝: {SysInfo.Size(Math.Max(0, after - before))} 확보";
+            }, other);
+        };
+        c4.Add(Theme.Row(hb, wu,
             Tip(Theme.Btn("새 앱·파일 저장 위치 바꾸기", (_, _) => Shell.Open("ms-settings:savelocations"), false, "\uE713"), "새로 설치할 앱, 새 문서·사진 등을 처음부터 다른 드라이브에 저장하게 합니다."),
-            Tip(Theme.Btn("용량 관리로", (_, _) => H.Navigate("disk"), false, "\uEDA2"), "임시 파일·캐시·Windows 업데이트 찌꺼기 정리, 큰 파일 찾기")));
+            Tip(Theme.Btn("용량 관리로", (_, _) => H.Navigate("disk"), false, "\uEDA2"), "임시 파일·캐시 정리, 큰 파일 찾기")));
         c4.Add(other);
         c4.Add(Theme.Note("게임은 Steam·Epic 등 런처의 '설치 폴더 옮기기' 기능을 써도 됩니다 (Steam: 설정 > 저장 공간)."));
         Add(c4);
