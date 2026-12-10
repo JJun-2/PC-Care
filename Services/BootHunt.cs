@@ -1,0 +1,379 @@
+using System.Diagnostics;
+using System.Text.Json;
+using PcCare.Core;
+
+namespace PcCare.Services;
+
+/// <summary>켜고 끌 대상 하나 (서비스·시작 프로그램·예약 작업·PC Care 자동 기능)</summary>
+public sealed class HuntItem
+{
+    public string Kind { get; set; } = "";   // svc · run · task · pccare
+    public string Id { get; set; } = "";     // 서비스 이름 · 시작 프로그램 이름 · 작업 경로
+    public string Name { get; set; } = "";   // 보여 줄 이름
+    public string Orig { get; set; } = "";   // 서비스 원래 시작 방식 (auto · delayed-auto)
+    public string Location { get; set; } = "";
+    public string Company { get; set; } = "";
+    public string Role { get; set; } = "";      // 하는 일
+    public int Risk { get; set; } = 1;          // 멈춤 의심 0 낮음 · 1 중간 · 2 높음
+    public string RiskWhy { get; set; } = "";
+    public double MemMB { get; set; }           // 지금 쓰는 메모리 (서비스)
+    public bool Protected { get; set; }         // 끄려 했는데 막힘 (보안 프로그램 자체 보호)
+}
+
+public sealed class HuntState
+{
+    public bool Active { get; set; }
+    public string Phase { get; set; } = "";             // clean · narrow · done
+    public List<HuntItem> All { get; set; } = new();
+    public List<string> Suspects { get; set; } = new();  // 아직 범인일 수 있는 것 (Kind:Id)
+    public List<string> Good { get; set; } = new();      // 켜도 멈추지 않은 것
+    public List<string> Batch { get; set; } = new();     // 이번 부팅에 시험 삼아 켠 것
+    public DateTime? TestBoot { get; set; }              // 시험 중인 부팅 시각 (null = 다음 부팅이 시험)
+    public bool Passed { get; set; }                     // 시험 부팅이 15분을 버텼는지
+    public string Culprit { get; set; } = "";
+    public string Conclusion { get; set; } = "";
+    public List<string> Log { get; set; } = new();
+    public DateTime Started { get; set; }
+    public List<string> ManualOff { get; set; } = new(); // 직접 고른 모드에서 끈 것
+}
+
+/// <summary>
+/// 부팅 후 몇 분 안에 PC 가 굳을 때 자동으로 범인 찾기.
+/// ① 처음: 타사 서비스·시작 프로그램·예약 작업·PC Care 자동 기능을 모두 끔 (= 클린 부팅). 이것만으로 멈추지 않으면 그대로 써도 됨.
+/// ② 그 뒤로는 부팅이 15분을 버틸 때마다 남은 후보의 절반을 다시 켬. 멈추면 다음에 켤 때 그 절반을 바로 다시 끄고 반으로 나눔.
+///    → 사용자는 평소처럼 쓰고, 멈추면 지금처럼 강제로 다시 켜기만 하면 됨. 후보 60개도 6~7번 부팅이면 찾음.
+/// ③ 모두 꺼도 멈추면 프로그램 탓이 아님 → 모두 원래대로 되돌리고 '최근 바뀐 것(업데이트·드라이버)·복원 지점'을 안내.
+/// </summary>
+public sealed class BootHunt
+{
+    readonly AppHost H;
+    static string PathOf => Path.Combine(AppInfo.DataDir, "boothunt.json");
+    public HuntState State { get; private set; } = new();
+    public event Action Changed;
+    System.Windows.Forms.Timer _passTimer;
+    const int PassMinutes = 15;
+
+    public BootHunt(AppHost h)
+    {
+        H = h;
+        try { if (File.Exists(PathOf)) State = JsonSerializer.Deserialize<HuntState>(File.ReadAllText(PathOf)) ?? new(); } catch { State = new(); }
+    }
+
+    void Save() { try { File.WriteAllText(PathOf, JsonSerializer.Serialize(State, new JsonSerializerOptions { WriteIndented = true })); } catch { } Changed?.Invoke(); }
+    void Note(string s) { State.Log.Add($"{DateTime.Now:M'/'d HH:mm} {s}"); if (State.Log.Count > 200) State.Log.RemoveAt(0); Log.Act("멈춤 범인 찾기: " + s); }
+
+    public static DateTime BootTime => DateTime.Now - TimeSpan.FromMilliseconds(Environment.TickCount64);
+    public static string Key(HuntItem i) => i.Kind + ":" + i.Id;
+
+    /// <summary>PC Care 자동 기능을 쉬어야 하는지 (범인 찾기 중 PC Care 도 후보일 때)</summary>
+    public bool PcCareQuiet => (State.Active && State.All.Any(i => i.Kind == "pccare") && !Enabled("pccare:self"))
+                               || State.Culprit == "pccare:self"; // PC Care 가 범인이면 끝난 뒤에도 자동 기능을 계속 쉼 ('모두 원래대로'를 누르면 풀림)
+
+    bool Enabled(string key) => State.Phase switch
+    {
+        "clean" => false,
+        "manual" => !State.ManualOff.Contains(key),
+        _ => State.Good.Contains(key) || State.Batch.Contains(key) || !State.All.Any(i => Key(i) == key)
+    };
+
+    /// <summary>목록 한 줄의 상태 글</summary>
+    public string StatusOf(HuntItem i)
+    {
+        var k = Key(i);
+        if (i.Protected) return "끌 수 없음 (자체 보호)";
+        if (State.Culprit == k) return "범인 (꺼 둠)";
+        if (!State.Active) return "켜져 있음";
+        return State.Phase switch
+        {
+            "clean" => "꺼 둠 (시험)",
+            "manual" => State.ManualOff.Contains(k) ? "꺼 둠 (직접)" : "켜져 있음",
+            "narrow" => State.Good.Contains(k) ? "괜찮음 (켬)" : State.Batch.Contains(k) ? "시험 중 (켬)" : State.Suspects.Contains(k) ? "의심 (꺼 둠)" : "켜져 있음",
+            _ => "켜져 있음"
+        };
+    }
+
+    /// <summary>바꾸지 않고 목록만 불러오기 (화면에 보여 주려고). 진행 중이면 지금 목록 그대로</summary>
+    public async Task<List<HuntItem>> PreviewAsync()
+    {
+        if (State.Active && State.All.Count > 0) return State.All;
+        var items = await CollectAsync();
+        var keep = State.All.Where(i => i.Protected).Select(Key).ToHashSet();
+        foreach (var i in items) i.Protected = keep.Contains(Key(i));
+        State.All = items; Save();
+        return items;
+    }
+
+    /// <summary>직접 고른 것만 끄거나 켜기 (자동 범인 찾기 대신). 끈 것은 다음 부팅부터 적용, '모두 원래대로'로 되돌림</summary>
+    public async Task<string> ManualAsync(IEnumerable<string> keys, bool off)
+    {
+        if (!SysInfo.IsAdmin) return "관리자 권한이 필요합니다.";
+        if (State.Active && State.Phase != "manual") return "자동 범인 찾기 중입니다. 먼저 '그만두고 모두 원래대로'를 누르세요.";
+        if (State.All.Count == 0) await PreviewAsync();
+        if (!State.Active) { State.Active = true; State.Phase = "manual"; State.ManualOff = new(); State.Started = DateTime.Now; State.Culprit = ""; State.Conclusion = ""; }
+        int n = 0; var failed = new List<string>();
+        foreach (var k in keys.Distinct())
+        {
+            var i = State.All.FirstOrDefault(x => Key(x) == k);
+            if (i == null) continue;
+            if (await SetAsync(i, !off))
+            {
+                if (off) { if (!State.ManualOff.Contains(k)) State.ManualOff.Add(k); } else State.ManualOff.Remove(k);
+                n++;
+            }
+            else if (off) { i.Protected = true; failed.Add(i.Name); }
+        }
+        if (State.ManualOff.Count == 0 && off == false) { State.Active = false; State.Phase = ""; }
+        Note($"직접: {n}개 {(off ? "끔" : "켬")}" + (failed.Count > 0 ? $" · 끄지 못함 {failed.Count}개: {string.Join(", ", failed.Take(4))}" : ""));
+        Save();
+        return $"{n}개를 {(off ? "껐습니다" : "켰습니다")}. 다음에 PC 를 켤 때부터 적용됩니다." + (failed.Count > 0 ? $" 끄지 못한 것 {failed.Count}개는 그 프로그램이 스스로 막고 있습니다 (자체 보호)." : "");
+    }
+
+    // ------------------------------------------------------------ 시작·끝
+
+    /// <summary>후보를 모으고 모두 끔. 복원 지점을 먼저 만듦</summary>
+    public async Task<string> StartAsync(Action<string> log)
+    {
+        if (!SysInfo.IsAdmin) return "관리자 권한이 필요합니다. PC Care 를 관리자 모드로 다시 시작한 뒤 눌러 주세요.";
+        if (State.Active) return "이미 범인 찾기 중입니다.";
+        log?.Invoke("복원 지점 만드는 중…");
+        await Shell.PowerShell("Checkpoint-Computer -Description 'PC Care 멈춤 범인 찾기 전' -RestorePointType MODIFY_SETTINGS -ErrorAction SilentlyContinue", 120000);
+        log?.Invoke("켜지는 프로그램(서비스·시작 프로그램·예약 작업) 모으는 중…");
+        var items = await CollectAsync();
+        if (items.Count == 0) return "끌 수 있는 타사 프로그램을 찾지 못했습니다.";
+        State = new HuntState { Active = true, Phase = "clean", All = items, Started = DateTime.Now }; // 의심 높은 것부터 정렬돼 있음 → 반으로 나눌 때 높은 것끼리 먼저
+        Note($"시작: 후보 {items.Count}개 (서비스 {items.Count(i => i.Kind == "svc")} · 시작 프로그램 {items.Count(i => i.Kind == "run")} · 예약 작업 {items.Count(i => i.Kind == "task")} · PC Care 자동 기능) 모두 끔");
+        var failed = await ApplyAsync(log);
+        if (failed.Count > 0) Note($"끄지 못한 것 {failed.Count}개 (보안 프로그램이 스스로 막음): {string.Join(", ", failed.Take(5))} — 이것들은 켜진 채로 시험됩니다");
+        State.TestBoot = null; State.Passed = false;
+        Save();
+        return $"후보 {items.Count}개를 모두 껐습니다. 이제 PC 를 다시 시작하세요. 다시 켠 뒤 {PassMinutes}분 동안 멈추지 않으면 PC Care 가 알아서 절반씩 다시 켜 보며 범인을 찾습니다. 멈추면 지금처럼 강제로 다시 켜기만 하세요.";
+    }
+
+    /// <summary>그만두고 모두 원래대로 (범인을 찾았으면 범인만 계속 끈 채로 둘 수 있음)</summary>
+    public async Task<string> StopAsync(bool keepCulpritOff)
+    {
+        if (!State.Active && State.All.Count == 0) return "진행 중인 범인 찾기가 없습니다.";
+        var keepOff = keepCulpritOff && State.Culprit.Length > 0 ? State.Culprit : null;
+        if (!keepCulpritOff) State.Culprit = ""; // '모두 원래대로' = 범인 표시도 지움 (PC Care 자동 기능도 다시 켜짐)
+        State.Phase = "restore";
+        foreach (var i in State.All) await SetAsync(i, Key(i) != keepOff);
+        State.Active = false;
+        Note(keepOff != null ? $"끝: 범인 '{NameOf(keepOff)}' 만 꺼 두고 나머지는 원래대로" : "끝: 모두 원래대로 되돌림");
+        Save();
+        return keepOff != null ? $"'{NameOf(keepOff)}' 만 꺼 두고 나머지는 모두 원래대로 켰습니다." : "모두 원래대로 되돌렸습니다. 다음 부팅부터 적용됩니다.";
+    }
+
+    string NameOf(string key) => State.All.FirstOrDefault(i => Key(i) == key)?.Name ?? key;
+
+    // ------------------------------------------------------------ 부팅마다
+
+    /// <summary>PC Care 가 켜질 때 (UI 스레드). 지난 시험 부팅이 멈췄는지 보고 다음 단계를 정함</summary>
+    public async Task OnStartupAsync()
+    {
+        if (!State.Active || State.Phase == "manual") return; // 직접 고른 모드는 자동 판단 안 함
+        try
+        {
+            var boot = BootTime;
+            if (State.TestBoot == null)
+            {
+                // 설정을 바꾼 뒤 첫 부팅 = 이번 부팅이 시험
+                State.TestBoot = boot; State.Passed = false; Save();
+            }
+            else if (boot > State.TestBoot.Value.AddMinutes(1))
+            {
+                // 시험 부팅이 끝나고 새로 켜짐. 15분을 버텼으면 그때 이미 다음 단계로 넘어가서 TestBoot 가 비어 있음 → 여기 오면 못 버틴 것
+                bool crashed = !State.Passed && await CrashedBetweenAsync(State.TestBoot.Value, boot);
+                if (crashed)
+                {
+                    await DecideAsync(froze: true); // 다음 설정을 적용하고, 이번 부팅은 의심 서비스를 멈춘 채로 씀 (다음 부팅이 새 시험)
+                    return;
+                }
+                if (!State.Passed) Note("지난 부팅은 15분 전에 정상 종료돼서 판단하지 못함 → 같은 상태로 한 번 더 시험");
+                State.TestBoot = boot; State.Passed = false; Save();
+            }
+            else if (State.Passed) return; // 이번 부팅은 이미 통과
+            StartPassTimer();
+        }
+        catch (Exception ex) { Log.Warn("범인 찾기: " + ex.Message); }
+    }
+
+    void StartPassTimer()
+    {
+        _passTimer?.Dispose();
+        var left = TimeSpan.FromMinutes(PassMinutes) - TimeSpan.FromMilliseconds(Environment.TickCount64);
+        _passTimer = new System.Windows.Forms.Timer { Interval = (int)Math.Clamp(left.TotalMilliseconds, 1000, int.MaxValue) };
+        _passTimer.Tick += async (_, _) =>
+        {
+            _passTimer.Stop();
+            if (!State.Active || State.Passed) return;
+            State.Passed = true; Save();
+            await DecideAsync(froze: false);
+        };
+        _passTimer.Start();
+    }
+
+    /// <summary>지난 시험 결과로 다음 단계 정하기</summary>
+    async Task DecideAsync(bool froze)
+    {
+        if (State.Phase == "clean")
+        {
+            if (froze)
+            {
+                var prot = State.All.Where(i => i.Protected).Select(i => i.Name).ToList();
+                State.Conclusion = prot.Count > 0
+                    ? $"끌 수 있는 것을 모두 꺼도 멈췄습니다. 그런데 스스로 꺼지지 않는 보안 프로그램 {prot.Count}개({string.Join(", ", prot.Take(3))})는 켜진 채였습니다 → 이것들이 가장 의심스럽습니다. 그 프로그램 설정에서 '자체 보호'를 끄거나 잠시 지운 뒤 다시 시험하세요 (회사 보안이면 전산 담당자에게). 그래도 멈추면 Windows 업데이트·드라이버·장치 쪽입니다."
+                    : "모두 꺼도 멈췄습니다 → 프로그램 탓이 아닙니다. Windows 업데이트·드라이버·장치 쪽입니다. '멈춤 원인 찾기'의 '최근 바뀐 것'과 '복원 지점'을 보세요.";
+                Note("모두 끈 상태에서도 멈춤 → 프로그램 탓 아님. 모두 원래대로");
+                await StopAsync(false);
+                State.Phase = "done"; Save();
+                H.Notify("멈춤 범인 찾기", State.Conclusion, true, "repair", true);
+                return;
+            }
+            Note($"모두 끈 상태로 {PassMinutes}분 버팀 → 범인은 후보 안에 있음. 절반씩 켜 봅니다");
+            State.Phase = "narrow";
+            State.Suspects = State.All.Where(i => !i.Protected).Select(Key).ToList();
+            State.Good.Clear();
+        }
+        else if (State.Phase == "narrow")
+        {
+            if (froze) { Note($"켠 {State.Batch.Count}개 중에 범인이 있음 → 그 안에서 다시 반으로"); State.Suspects = State.Batch.ToList(); }
+            else { Note($"켠 {State.Batch.Count}개는 괜찮음"); State.Good.AddRange(State.Batch); State.Suspects = State.Suspects.Except(State.Batch).ToList(); }
+        }
+        else return;
+
+        if (State.Suspects.Count == 1)
+        {
+            State.Culprit = State.Suspects[0];
+            State.Conclusion = State.Culprit == "pccare:self"
+                ? "범인은 PC Care 자동 기능이었습니다. 죄송합니다. PC Care 는 자동 기능(정리·감시·동기화 등)을 끈 채로 기록만 합니다. 나머지는 원래대로 켰습니다. 이 결과를 알려 주시면 고치겠습니다."
+                : $"범인을 찾았습니다: '{NameOf(State.Culprit)}'. 이것만 꺼 두고 나머지는 원래대로 켰습니다. 이 프로그램을 업데이트하거나 지우세요.";
+            Note("범인: " + NameOf(State.Culprit));
+            await StopAsync(keepCulpritOff: true);
+            State.Phase = "done"; Save();
+            H.Notify("멈춤 범인을 찾았습니다", State.Conclusion, true, "repair", true);
+            return;
+        }
+        if (State.Suspects.Count == 0)
+        {
+            State.Conclusion = "다시 켠 뒤로는 멈추지 않았습니다 (멈춤이 다시 나오지 않음). 모두 원래대로 되돌렸습니다. 또 멈추면 다시 시작하세요.";
+            await StopAsync(false);
+            State.Phase = "done"; Save();
+            return;
+        }
+        // 남은 후보의 절반을 켜서 다음 부팅에 시험
+        State.Batch = State.Suspects.Take((State.Suspects.Count + 1) / 2).ToList();
+        var failed = await ApplyAsync(null);
+        if (froze) await StopNowAsync(); // 지금 부팅도 같은 상태라 또 멈출 수 있음 → 의심 서비스를 바로 멈춤
+        State.TestBoot = null; // 설정은 다음 부팅부터 → 다음 부팅이 새 시험
+        State.Passed = false;
+        Note($"다음 부팅 시험: 후보 {State.Suspects.Count}개 중 {State.Batch.Count}개 켬 ({string.Join(", ", State.Batch.Take(4).Select(NameOf))}{(State.Batch.Count > 4 ? " …" : "")})");
+        Save();
+        if (!froze) H.Notify("멈춤 범인 찾기", $"{PassMinutes}분 동안 멈추지 않았습니다. 다음에 PC 를 켤 때 후보 {State.Batch.Count}개를 다시 켜서 시험합니다 (남은 후보 {State.Suspects.Count}개). 평소처럼 쓰세요.", false, "repair");
+    }
+
+    /// <summary>멈춘 뒤 켜진 이번 부팅: 시험하던(의심) 서비스를 바로 멈춰서 또 멈추지 않게</summary>
+    async Task StopNowAsync()
+    {
+        foreach (var i in State.All.Where(i => i.Kind == "svc" && !State.Good.Contains(Key(i)) && !State.Batch.Contains(Key(i))))
+            await Shell.Run("sc.exe", $"stop \"{i.Id}\"");
+    }
+
+    static async Task<bool> CrashedBetweenAsync(DateTime from, DateTime to)
+    {
+        var r = await Shell.PowerShell($"@(Get-WinEvent -FilterHashtable @{{LogName='System';ProviderName='Microsoft-Windows-Kernel-Power';Id=41;StartTime=[datetime]'{from:yyyy-MM-dd HH:mm:ss}'}} -ErrorAction SilentlyContinue).Count", 60000);
+        return int.TryParse(r.Trim(), out var n) && n > 0;
+    }
+
+    // ------------------------------------------------------------ 모으기·적용
+
+    const string CollectScript = """
+        $o=@()
+        Get-CimInstance Win32_Service -ErrorAction SilentlyContinue | ? { $_.StartMode -eq 'Auto' -and $_.PathName } | % {
+          $p=$_.PathName.Trim(); if($p.StartsWith('"')){ $p=$p.Substring(1, $p.IndexOf('"',1)-1) } else { $p=($p -split ' ')[0] }
+          $p=[Environment]::ExpandEnvironmentVariables($p)
+          $co=''; try { $co=(Get-Item $p -ErrorAction Stop).VersionInfo.CompanyName } catch {}
+          $mem=0; if($_.ProcessId){ try { $mem=[math]::Round((Get-Process -Id $_.ProcessId -ErrorAction Stop).WorkingSet64/1MB,1) } catch {} }
+          if ($co -notmatch 'Microsoft' -and $p -notmatch '\\Windows\\(System32|SysWOW64)\\svchost') { $o += [pscustomobject]@{Kind='svc';Id=$_.Name;Name="$($_.DisplayName)";Company="$co";Orig=$(if($_.DelayedAutoStart){'delayed-auto'}else{'auto'});Location=$p;MemMB=$mem} }
+        }
+        Get-ScheduledTask -ErrorAction SilentlyContinue | ? { $_.State -ne 'Disabled' -and $_.TaskPath -notlike '\Microsoft\*' -and $_.TaskName -notmatch 'PcCare' -and ($_.Triggers | ? { $_.CimClass.CimClassName -match 'Logon|Boot' }) } | % {
+          $ex=''; try { $ex=($_.Actions | Select -First 1).Execute } catch {}
+          $o += [pscustomobject]@{Kind='task';Id="$($_.TaskPath)$($_.TaskName)";Name="$($_.TaskName)";Company="$($_.Author)";Orig='';Location="$ex";MemMB=0}
+        }
+        @($o) | ConvertTo-Json -Compress -Depth 3
+        """;
+
+    async Task<List<HuntItem>> CollectAsync()
+    {
+        var list = new List<HuntItem>();
+        try
+        {
+            var json = await Shell.PowerShell(CollectScript, 180000);
+            var i = json.IndexOf('[') is var a && a >= 0 ? a : json.IndexOf('{');
+            if (i >= 0)
+            {
+                var t = json[i..].Trim();
+                if (t.StartsWith("{")) t = "[" + t + "]";
+                list.AddRange(JsonSerializer.Deserialize<List<HuntItem>>(t) ?? new());
+            }
+        }
+        catch (Exception ex) { Log.Warn("범인 찾기 모으기: " + ex.Message); }
+        foreach (var e in H.Startup.List().Where(e => e.Enabled))
+            list.Add(new HuntItem { Kind = "run", Id = e.Name, Name = e.Name, Location = e.Location, Company = e.Command });
+        list.Add(new HuntItem { Kind = "pccare", Id = "self", Name = "PC Care 자동 기능", Role = "PC Care 의 자동 정리·감시·동기화·광고 창 감시", Risk = 1, RiskWhy = "부팅 직후 여러 가지를 확인합니다. 후보에서 빼지 않고 같이 시험합니다." });
+        foreach (var i in list.Where(i => i.Kind != "pccare"))
+        {
+            var info = ProgramKb.Of(i.Name, i.Company, i.Location);
+            i.Role = info.Role.Length > 0 ? info.Role : i.Kind switch { "svc" => "서비스 (뒤에서 늘 도는 프로그램)", "task" => "예약 작업 (켜질 때 실행)", _ => "시작 프로그램 (로그인하면 실행)" };
+            i.Risk = info.Risk; i.RiskWhy = info.RiskWhy;
+            if (i.Kind == "run") i.Company = "";
+        }
+        // 의심 높은 것부터 (반으로 나눌 때 높은 것끼리 먼저 시험)
+        return list.GroupBy(Key).Select(g => g.First()).OrderByDescending(i => i.Risk).ThenBy(i => i.Kind).ThenBy(i => i.Name).ToList();
+    }
+
+    /// <summary>지금 상태대로 켜고 끔 (Good·Batch 만 켬, clean 이면 모두 끔). 실패한 이름</summary>
+    async Task<List<string>> ApplyAsync(Action<string> log)
+    {
+        var failed = new List<string>();
+        foreach (var i in State.All)
+        {
+            bool on = Enabled(Key(i));
+            if (i.Protected) continue;
+            if (!await SetAsync(i, on)) { failed.Add(i.Name); if (!on) i.Protected = true; }
+        }
+        log?.Invoke($"적용: 켬 {State.All.Count(i => Enabled(Key(i)))}개 · 끔 {State.All.Count(i => !Enabled(Key(i)))}개");
+        return failed;
+    }
+
+    async Task<bool> SetAsync(HuntItem i, bool on)
+    {
+        try
+        {
+            switch (i.Kind)
+            {
+                case "svc":
+                    return await Shell.Run("sc.exe", $"config \"{i.Id}\" start= {(on ? (i.Orig.Length > 0 ? i.Orig : "auto") : "disabled")}") == 0;
+                case "task":
+                    return await Shell.Run("schtasks.exe", $"/Change /TN \"{i.Id}\" {(on ? "/ENABLE" : "/DISABLE")}") == 0;
+                case "run":
+                    var e = H.Startup.List().FirstOrDefault(x => x.Name == i.Id && x.Location == i.Location);
+                    return e != null && H.Startup.SetEnabled(e, on);
+                case "pccare":
+                    return true; // PcCareQuiet 로 다음 시작부터 반영
+            }
+        }
+        catch { }
+        return false;
+    }
+
+    /// <summary>화면에 보일 한 줄 상태</summary>
+    public string Summary()
+    {
+        var s = State;
+        if (!s.Active) return s.Conclusion.Length > 0 ? s.Conclusion : s.All.Count > 0 ? $"후보 {s.All.Count}개 (의심 높음 {s.All.Count(i => i.Risk == 2)}개). 자동으로 찾거나, 아래에서 골라 직접 꺼 보세요." : "진행 중이 아닙니다. '목록 불러오기'를 누르면 켜지는 프로그램을 보여 줍니다.";
+        if (s.Phase == "manual") return $"직접 고른 모드: {s.ManualOff.Count}개를 꺼 둠. 다시 켠 뒤 멈추는지 보세요. 멈추지 않으면 범인은 꺼 둔 것 중에 있습니다.";
+        if (s.Phase == "clean") return $"1단계: 후보 {s.All.Count}개를 모두 끈 상태로 시험 중 — " + (s.TestBoot == null ? "PC 를 다시 시작하세요." : s.Passed ? "통과" : $"켠 뒤 {PassMinutes}분 동안 멈추지 않으면 다음 단계로 넘어갑니다.");
+        return $"좁히는 중: 남은 후보 {s.Suspects.Count}개 · 괜찮은 것 {s.Good.Count}개 · 이번 시험 {s.Batch.Count}개 — " +
+               (s.TestBoot == null ? "다음에 PC 를 켤 때 시험합니다." : $"켠 뒤 {PassMinutes}분 동안 멈추지 않으면 통과");
+    }
+}

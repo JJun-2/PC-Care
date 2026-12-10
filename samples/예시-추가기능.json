@@ -1,0 +1,11 @@
+{
+  "id": "sample",
+  "name": "예시 추가 기능",
+  "version": "1.0",
+  "actions": [
+    { "id": "dns", "title": "DNS 캐시 비우기", "file": "ipconfig.exe", "args": "/flushdns" },
+    { "id": "calc", "title": "계산기", "file": "calc.exe", "open": true },
+    { "id": "devmgr", "title": "장치 관리자", "file": "devmgmt.msc", "open": true },
+    { "id": "kakao", "title": "카카오톡", "file": "%LOCALAPPDATA%\\Kakao\\KakaoTalk\\KakaoTalk.exe", "open": true }
+  ]
+}

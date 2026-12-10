@@ -1,0 +1,79 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    PC Care - Made By J
+    버전을 올릴 때는 아래 Version 한 줄과 CHANGELOG.md 만 수정하면 됩니다.
+  -->
+  <PropertyGroup>
+    <Version>1.27.0</Version>
+    <!-- 배포용 업데이트 주소 (release 스크립트가 채움). 이 주소가 들어간 exe 를 받은 PC 는 자동으로 업데이트됩니다 -->
+    <UpdateFeedUrl Condition="'$(UpdateFeedUrl)' == ''"></UpdateFeedUrl>
+    <UpdatePublicKey Condition="'$(UpdatePublicKey)' == ''"></UpdatePublicKey>
+    <AssemblyName>PcCare</AssemblyName>
+    <RootNamespace>PcCare</RootNamespace>
+    <Product>PC Care</Product>
+    <Company>J</Company>
+    <Authors>J</Authors>
+    <Copyright>Made By J</Copyright>
+
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <!-- WinForms 를 직접 참조 (리눅스/윈도우 어디서든 같은 방식으로 빌드) -->
+    <ImportWindowsDesktopTargets>false</ImportWindowsDesktopTargets>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <NoWarn>CA1416;CS8632</NoWarn>
+
+    <ApplicationIcon>Assets\app.ico</ApplicationIcon>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+
+    <!-- 어떤 PC에서도 .NET 설치 없이 실행되는 단일 exe -->
+    <SelfContained>true</SelfContained>
+    <PublishSingleFile>true</PublishSingleFile>
+    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+    <!-- 압축 안 함: exe 는 커지지만 켤 때마다 150MB 를 푸는 시간이 없어 시작이 빠름 (zip 크기는 거의 같음) -->
+    <EnableCompressionInSingleFile>false</EnableCompressionInSingleFile>
+    <DebugType>none</DebugType>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+
+    <!-- 빠른 실행 / 적은 메모리 -->
+    <!-- 미리 컴파일: 켤 때마다 코드를 번역(JIT)하지 않아 시작이 빨라짐 -->
+    <PublishReadyToRun>true</PublishReadyToRun>
+    <TieredPGO>true</TieredPGO>
+    <TieredCompilationQuickStartForLoops>true</TieredCompilationQuickStartForLoops>
+    <ServerGarbageCollection>false</ServerGarbageCollection>
+    <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
+    <UseSystemResourceKeys>false</UseSystemResourceKeys>
+    <SatelliteResourceLanguages>ko</SatelliteResourceLanguages>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <AssemblyMetadata Include="UpdateFeedUrl" Value="$(UpdateFeedUrl)" />
+    <AssemblyMetadata Include="UpdatePublicKey" Value="$(UpdatePublicKey)" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.WindowsDesktop.App.WindowsForms" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Using Include="System.Diagnostics" />
+    <Using Include="System.Drawing" />
+    <Using Include="System.Text" />
+    <Using Include="System.Windows.Forms" />
+    <Using Include="System.Runtime.InteropServices" />
+    <Using Include="Microsoft.Win32" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="CHANGELOG.md" LogicalName="CHANGELOG.md" />
+    <EmbeddedResource Include="Assets\app.ico" LogicalName="app.ico" />
+    <None Remove="docs\**;samples\**;dist\**" />
+    <Compile Remove="samples\**;dist\**" />
+  </ItemGroup>
+
+</Project>

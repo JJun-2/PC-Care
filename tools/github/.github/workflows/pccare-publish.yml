@@ -1,0 +1,32 @@
+# PC Care 자동 서명·배포
+# 'upload' 브랜치에 PcCare_vX.Y.Z.zip 이 올라오면 GitHub 서버에서 서명하고 릴리스로 배포합니다.
+# 서명 열쇠는 저장소 Settings > Secrets and variables > Actions 의 PCCARE_SIGN_KEY 에만 있고, 누구도 다시 읽을 수 없습니다.
+name: PC Care 자동 배포
+on:
+  push:
+    branches: [upload]
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: pccare-publish
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: upload
+          fetch-depth: 1
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install --quiet cryptography==43.0.3
+      - name: 서명하고 배포
+        env:
+          PCCARE_SIGN_KEY: ${{ secrets.PCCARE_SIGN_KEY }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: python .github/pccare/publish.py
