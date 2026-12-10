@@ -35,6 +35,15 @@ public sealed class HuntState
     public List<string> Log { get; set; } = new();
     public DateTime Started { get; set; }
     public List<string> ManualOff { get; set; } = new(); // 직접 고른 모드에서 끈 것
+    // ---- 완전 자동 모드 (재시작까지 PC Care 가 알아서)
+    public bool Auto { get; set; }                       // true = 시험이 끝나면 PC Care 가 직접 다시 시작함
+    public int PassMin { get; set; } = 15;               // 이만큼 멈추지 않으면 통과
+    public List<string> Queue { get; set; } = new();     // 아직 켜 보지 않은 것 (의심 낮은 것부터)
+    public List<string> Culprits { get; set; } = new();  // 찾은 범인들 (하나 찾아도 나머지를 끝까지 시험)
+    public int Size { get; set; } = 4;                   // 다음에 한꺼번에 켜 볼 개수 (통과할 때마다 2배)
+    public int Rounds { get; set; }                      // 자동 재시작 횟수
+    public DateTime? RebootAt { get; set; }              // 예약된 자동 재시작 시각
+    public DateTime? PassDue { get; set; }               // 이번 시험이 통과되는 시각
 }
 
 /// <summary>
@@ -51,7 +60,8 @@ public sealed class BootHunt
     public HuntState State { get; private set; } = new();
     public event Action Changed;
     System.Windows.Forms.Timer _passTimer;
-    const int PassMinutes = 15;
+    int PassMinutes => State.PassMin is >= 3 and <= 120 ? State.PassMin : 15;
+    const int MaxRounds = 40; // 자동 재시작이 끝없이 이어지지 않게 하는 안전 한도
 
     public BootHunt(AppHost h)
     {
@@ -68,7 +78,7 @@ public sealed class BootHunt
 
     /// <summary>PC Care 자동 기능을 쉬어야 하는지 (범인 찾기 중 PC Care 도 후보일 때)</summary>
     public bool PcCareQuiet => (State.Active && State.All.Any(i => i.Kind == "pccare") && !Enabled("pccare:self"))
-                               || State.Culprit == "pccare:self"; // PC Care 가 범인이면 끝난 뒤에도 자동 기능을 계속 쉼 ('모두 원래대로'를 누르면 풀림)
+                               || State.Culprit == "pccare:self" || State.Culprits.Contains("pccare:self"); // PC Care 가 범인이면 끝난 뒤에도 자동 기능을 계속 쉼 ('모두 원래대로'를 누르면 풀림)
 
     bool Enabled(string key) => State.Phase switch
     {
@@ -82,12 +92,13 @@ public sealed class BootHunt
     {
         var k = Key(i);
         if (i.Protected) return "끌 수 없음 (자체 보호)";
-        if (State.Culprit == k) return "범인 (꺼 둠)";
+        if (State.Culprit == k || State.Culprits.Contains(k)) return "범인 (꺼 둠)";
         if (!State.Active) return "켜져 있음";
         return State.Phase switch
         {
             "clean" => "꺼 둠 (시험)",
             "manual" => State.ManualOff.Contains(k) ? "꺼 둠 (직접)" : "켜져 있음",
+            "auto" => State.Good.Contains(k) ? "괜찮음 (켬)" : State.Batch.Contains(k) ? "시험 중 (켬)" : State.Suspects.Contains(k) ? "의심 (꺼 둠)" : State.Queue.Contains(k) ? "순서 기다림 (꺼 둠)" : "켜져 있음",
             "narrow" => State.Good.Contains(k) ? "괜찮음 (켬)" : State.Batch.Contains(k) ? "시험 중 (켬)" : State.Suspects.Contains(k) ? "의심 (꺼 둠)" : "켜져 있음",
             _ => "켜져 있음"
         };
@@ -157,7 +168,7 @@ public sealed class BootHunt
     // ------------------------------------------------------------ 시작·끝
 
     /// <summary>후보를 모으고 모두 끔. 복원 지점을 먼저 만듦</summary>
-    public async Task<string> StartAsync(Action<string> log)
+    public async Task<string> StartAsync(Action<string> log, bool auto = false, int passMin = 15)
     {
         if (!SysInfo.IsAdmin) return "관리자 권한이 필요합니다. PC Care 를 관리자 모드로 다시 시작한 뒤 눌러 주세요.";
         if (State.Active) return "이미 범인 찾기 중입니다.";
@@ -166,29 +177,79 @@ public sealed class BootHunt
         log?.Invoke("켜지는 프로그램(서비스·시작 프로그램·예약 작업) 모으는 중…");
         var items = await CollectAsync();
         if (items.Count == 0) return "끌 수 있는 타사 프로그램을 찾지 못했습니다.";
-        State = new HuntState { Active = true, Phase = "clean", All = items, Started = DateTime.Now }; // 의심 높은 것부터 정렬돼 있음 → 반으로 나눌 때 높은 것끼리 먼저
+        State = new HuntState { Active = true, Phase = "clean", All = items, Started = DateTime.Now, Auto = auto, PassMin = passMin }; // 의심 높은 것부터 정렬돼 있음 → 반으로 나눌 때 높은 것끼리 먼저
         Note($"시작: 후보 {items.Count}개 (서비스 {items.Count(i => i.Kind == "svc")} · 시작 프로그램 {items.Count(i => i.Kind == "run")} · 예약 작업 {items.Count(i => i.Kind == "task")} · PC Care 자동 기능) 모두 끔");
         var failed = await ApplyAsync(log);
         if (failed.Count > 0) Note($"끄지 못한 것 {failed.Count}개 (보안 프로그램이 스스로 막음): {string.Join(", ", failed.Take(5))} — 이것들은 켜진 채로 시험됩니다");
         State.TestBoot = null; State.Passed = false;
         Save();
+        if (auto)
+        {
+            await EnsureAutoRunAsync();
+            await RebootSoonAsync(90, "모두 끈 상태로 시험을 시작합니다");
+            return $"후보 {items.Count}개를 모두 껐습니다. 90초 뒤 PC 가 저절로 다시 시작됩니다 (저장하지 않은 작업은 지금 저장하세요. 취소하려면 '자동 재시작 취소'). 그 뒤로는 PC 가 {PassMinutes}분을 버틸 때마다 알아서 다음 후보를 켜고 다시 시작하며 범인을 찾습니다. 멈추면 전원 버튼으로 강제로 다시 켜기만 하세요.";
+        }
         return $"후보 {items.Count}개를 모두 껐습니다. 이제 PC 를 다시 시작하세요. 다시 켠 뒤 {PassMinutes}분 동안 멈추지 않으면 PC Care 가 알아서 절반씩 다시 켜 보며 범인을 찾습니다. 멈추면 지금처럼 강제로 다시 켜기만 하세요.";
     }
 
     /// <summary>그만두고 모두 원래대로 (범인을 찾았으면 범인만 계속 끈 채로 둘 수 있음)</summary>
     public async Task<string> StopAsync(bool keepCulpritOff)
     {
-        if (keepCulpritOff && State.Culprit.Length == 0)
+        if (keepCulpritOff && State.Culprit.Length == 0 && State.Culprits.Count == 0)
             return "아직 범인을 찾지 못했습니다. 끝내려면 '그만두고 모두 원래대로'를 누르세요 (꺼 둔 것을 모두 다시 켬).";
         if (!State.Active && State.All.Count == 0) return "진행 중인 범인 찾기가 없습니다.";
-        var keepOff = keepCulpritOff && State.Culprit.Length > 0 ? State.Culprit : null;
-        if (!keepCulpritOff) State.Culprit = ""; // '모두 원래대로' = 범인 표시도 지움 (PC Care 자동 기능도 다시 켜짐)
+        var keepOff = new HashSet<string>();
+        if (keepCulpritOff) { foreach (var c in State.Culprits) keepOff.Add(c); if (State.Culprit.Length > 0) keepOff.Add(State.Culprit); }
+        else { State.Culprit = ""; State.Culprits.Clear(); } // '모두 원래대로' = 범인 표시도 지움 (PC Care 자동 기능도 다시 켜짐)
+        if (State.RebootAt != null) { await Shell.Run("shutdown.exe", "/a"); State.RebootAt = null; } // 예약된 자동 재시작 취소
+        State.Auto = false; State.Queue.Clear(); State.PassDue = null;
         State.Phase = "restore";
-        foreach (var i in State.All) await SetAsync(i, Key(i) != keepOff);
+        foreach (var i in State.All) await SetAsync(i, !keepOff.Contains(Key(i)));
         State.Active = false;
-        Note(keepOff != null ? $"끝: 범인 '{NameOf(keepOff)}' 만 꺼 두고 나머지는 원래대로" : "끝: 모두 원래대로 되돌림");
+        var names = string.Join(", ", keepOff.Select(NameOf));
+        Note(keepOff.Count > 0 ? $"끝: 범인 '{names}' 만 꺼 두고 나머지는 원래대로" : "끝: 모두 원래대로 되돌림");
         Save();
-        return keepOff != null ? $"'{NameOf(keepOff)}' 만 꺼 두고 나머지는 모두 원래대로 켰습니다." : "모두 원래대로 되돌렸습니다. 다음 부팅부터 적용됩니다.";
+        return keepOff.Count > 0 ? $"'{names}' 만 꺼 두고 나머지는 모두 원래대로 켰습니다." : "모두 원래대로 되돌렸습니다. 다음 부팅부터 적용됩니다.";
+    }
+
+    /// <summary>PC Care 가 Windows 시작 때 관리자 권한으로 저절로 켜져야 재시작 뒤에도 이어서 시험함</summary>
+    async Task EnsureAutoRunAsync()
+    {
+        try
+        {
+            if (H.S.AutoStart && H.S.AutoStartElevated && await H.AutoStart.TaskExistsAsync()) return;
+            H.S.AutoStart = true; H.S.AutoStartElevated = true; H.Save();
+            await H.AutoStart.EnableAsync(true);
+            Note("재시작 뒤에도 이어서 시험하려고 'Windows 시작할 때 관리자 권한으로 자동 실행'을 켰습니다");
+        }
+        catch (Exception ex) { Log.Warn("범인 찾기 자동 실행 등록: " + ex.Message); }
+    }
+
+    /// <summary>자동 재시작 예약 (저장 안 한 작업을 강제로 닫지는 않음)</summary>
+    async Task RebootSoonAsync(int sec, string why)
+    {
+        if (State.Rounds >= MaxRounds)
+        {
+            State.Auto = false; Note($"자동 재시작 {MaxRounds}번에 이르러 멈춤 (안전 한도). 이어서 하려면 직접 다시 시작하세요"); Save();
+            H.Notify("멈춤 범인 찾기", $"자동 재시작을 {MaxRounds}번 했습니다. 안전을 위해 여기서 멈춥니다. 직접 다시 시작하면 이어서 진행합니다.", true, "repair", true);
+            return;
+        }
+        State.Rounds++; State.RebootAt = DateTime.Now.AddSeconds(sec);
+        await Shell.Run("shutdown.exe", $"/r /t {sec} /c \"PC Care 범인 찾기: {why}. {sec}초 뒤 다시 시작합니다. 취소하려면 PC Care > 멈춤 해결 > '자동 재시작 취소'\"");
+        Note($"{sec}초 뒤 자동 재시작 ({why}) — {State.Rounds}번째");
+        Save();
+        H.Notify("멈춤 범인 찾기", $"{why}. {sec}초 뒤 PC 가 저절로 다시 시작됩니다. 저장하지 않은 작업을 저장하세요. 멈추려면 PC Care 에서 '자동 재시작 취소'를 누르세요.", true, "repair", true);
+    }
+
+    /// <summary>예약된 자동 재시작을 취소하고 자동 모드를 끔 (시험 상태는 그대로 두고, 직접 다시 시작하면 이어감)</summary>
+    public async Task<string> CancelRebootAsync()
+    {
+        if (!State.Active || !State.Auto) return "취소할 자동 재시작이 없습니다.";
+        if (State.RebootAt != null) await Shell.Run("shutdown.exe", "/a");
+        State.RebootAt = null; State.Auto = false; if (State.Rounds > 0) State.Rounds--;
+        Note("자동 재시작을 취소함 → 직접 다시 시작하면 이어서 진행");
+        Save();
+        return "자동 재시작을 취소했습니다. 지금까지의 시험 상태는 그대로이고, 직접 PC 를 다시 시작하면 이어서 진행합니다. (끝내려면 '그만두고 모두 원래대로')";
     }
 
     string NameOf(string key) => State.All.FirstOrDefault(i => Key(i) == key)?.Name ?? key;
@@ -202,6 +263,7 @@ public sealed class BootHunt
         try
         {
             var boot = BootTime;
+            State.RebootAt = null; // 다시 켜졌으니 예약된 재시작은 끝남
             if (State.TestBoot == null)
             {
                 // 설정을 바꾼 뒤 첫 부팅 = 이번 부팅이 시험
@@ -228,8 +290,12 @@ public sealed class BootHunt
     void StartPassTimer()
     {
         _passTimer?.Dispose();
-        var left = TimeSpan.FromMinutes(PassMinutes) - TimeSpan.FromMilliseconds(Environment.TickCount64);
+        // 켜진 때가 아니라 PC Care 가 뜬 때(= 로그인 때)부터 잼: 로그인이 늦어도 로그인한 뒤 시간만큼 지켜봄
+        var up = TimeSpan.FromMilliseconds(Environment.TickCount64);
+        try { var ps = DateTime.Now - Process.GetCurrentProcess().StartTime; if (ps < up) up = ps; } catch { }
+        var left = TimeSpan.FromMinutes(PassMinutes) - up;
         _passTimer = new System.Windows.Forms.Timer { Interval = (int)Math.Clamp(left.TotalMilliseconds, 1000, int.MaxValue) };
+        State.PassDue = DateTime.Now.AddMilliseconds(_passTimer.Interval);
         _passTimer.Tick += async (_, _) =>
         {
             _passTimer.Stop();
@@ -241,8 +307,9 @@ public sealed class BootHunt
     }
 
     /// <summary>지난 시험 결과로 다음 단계 정하기</summary>
-    async Task DecideAsync(bool froze)
+    internal async Task DecideAsync(bool froze)
     {
+        if (State.Phase == "auto") { await AutoStepAsync(froze, false); return; }
         if (State.Phase == "clean")
         {
             if (froze)
@@ -255,6 +322,14 @@ public sealed class BootHunt
                 await StopAsync(false);
                 State.Phase = "done"; Save();
                 H.Notify("멈춤 범인 찾기", State.Conclusion, true, "repair", true);
+                return;
+            }
+            if (State.Auto)
+            {
+                Note($"모두 끈 상태로 {PassMinutes}분 버팀 → 범인은 후보 안에 있음. 의심 낮은 것부터 몇 개씩 켜 봅니다");
+                State.Phase = "auto"; State.Good.Clear(); State.Suspects.Clear(); State.Batch.Clear(); State.Culprits.Clear(); State.Size = 4;
+                State.Queue = State.All.Where(i => !i.Protected).OrderBy(i => i.Risk).ThenBy(i => i.Kind).ThenBy(i => i.Name).Select(Key).ToList();
+                await AutoStepAsync(false, true);
                 return;
             }
             Note($"모두 끈 상태로 {PassMinutes}분 버팀 → 범인은 후보 안에 있음. 절반씩 켜 봅니다");
@@ -297,6 +372,70 @@ public sealed class BootHunt
         Note($"다음 부팅 시험: 후보 {State.Suspects.Count}개 중 {State.Batch.Count}개 켬 ({string.Join(", ", State.Batch.Take(4).Select(NameOf))}{(State.Batch.Count > 4 ? " …" : "")})");
         Save();
         if (!froze) H.Notify("멈춤 범인 찾기", $"{PassMinutes}분 동안 멈추지 않았습니다. 다음에 PC 를 켤 때 후보 {State.Batch.Count}개를 다시 켜서 시험합니다 (남은 후보 {State.Suspects.Count}개). 평소처럼 쓰세요.", false, "repair");
+    }
+
+    /// <summary>
+    /// 완전 자동: 의심 낮은 것 몇 개를 켜 보고, 통과하면 개수를 2배로 늘려 다음 것을, 멈추면 그 묶음을 반으로 줄여 가며 범인을 찾음.
+    /// 범인 하나를 찾아도 아직 켜 보지 않은 것을 끝까지 시험함. 시험이 끝날 때마다 PC 를 저절로 다시 시작.
+    /// </summary>
+    async Task AutoStepAsync(bool froze, bool first)
+    {
+        var S = State;
+        if (!first)
+        {
+            bool narrowing = S.Suspects.Count > 0;
+            if (froze)
+            {
+                // 멈춤 → 이번에 켠 묶음 안에 범인. 묶음 밖 후보는 대기열 앞으로 돌려서 나중에 다시 시험
+                var group = narrowing ? S.Suspects : S.Batch;
+                var rest = group.Except(S.Batch).ToList();
+                S.Queue.InsertRange(0, rest);
+                S.Suspects = S.Batch.ToList();
+                Note($"켠 {S.Batch.Count}개 중에 범인이 있음 → 그 안에서 다시 좁힘");
+            }
+            else
+            {
+                S.Good.AddRange(S.Batch);
+                if (narrowing) S.Suspects = S.Suspects.Except(S.Batch).ToList(); else S.Size = Math.Min(S.Size * 2, 64);
+                Note($"켠 {S.Batch.Count}개는 괜찮음");
+                if (narrowing && S.Suspects.Count == 0) Note("묶음 전체가 다시 괜찮았음 → 멈춤이 다시 나오지 않아 범인을 확정하지 못함");
+            }
+            S.Batch = new();
+            if (S.Suspects.Count == 1)
+            {
+                var c = S.Suspects[0]; S.Suspects.Clear();
+                S.Culprits.Add(c); S.Culprit = S.Culprits[0];
+                Note("범인 후보 확정: " + NameOf(c));
+            }
+        }
+        // 다음에 켤 것
+        if (S.Suspects.Count > 1) S.Batch = S.Suspects.Take((S.Suspects.Count + 1) / 2).ToList();
+        else if (S.Queue.Count > 0) { int n = Math.Min(Math.Max(S.Size, 1), S.Queue.Count); S.Batch = S.Queue.Take(n).ToList(); S.Queue.RemoveRange(0, n); }
+        else { await FinishAutoAsync(); return; }
+
+        await ApplyAsync(null);
+        if (froze) await StopNowAsync();
+        S.TestBoot = null; S.Passed = false; S.PassDue = null;
+        Note($"다음 시험: {S.Batch.Count}개 켬 ({string.Join(", ", S.Batch.Take(4).Select(NameOf))}{(S.Batch.Count > 4 ? " …" : "")}) · 괜찮은 것 {S.Good.Count} · 남은 후보 {S.Queue.Count + S.Suspects.Count}");
+        Save();
+        if (S.Auto) await RebootSoonAsync(froze ? 60 : 120, froze ? "멈춘 뒤 다음 후보를 시험합니다" : $"{PassMinutes}분 동안 멈추지 않았습니다. 다음 후보 {S.Batch.Count}개를 켜서 시험합니다");
+        else H.Notify("멈춤 범인 찾기", $"다음에 PC 를 켤 때 후보 {S.Batch.Count}개를 켜서 시험합니다 (남은 후보 {S.Queue.Count + S.Suspects.Count}개).", false, "repair");
+    }
+
+    async Task FinishAutoAsync()
+    {
+        var S = State;
+        var names = string.Join(", ", S.Culprits.Select(NameOf));
+        if (S.Culprits.Count > 0)
+            S.Conclusion = S.Culprits.Contains("pccare:self")
+                ? $"멈춤 범인: {names}. PC Care 자동 기능이 범인에 들어 있습니다. 죄송합니다. PC Care 는 자동 기능을 끈 채로 기록만 합니다. 이 결과를 알려 주시면 고치겠습니다. 나머지는 원래대로 켰습니다."
+                : $"범인을 찾았습니다: {names}. 이것만 꺼 두고 나머지는 원래대로 켰습니다. 이 프로그램을 업데이트하거나 지우세요 ({S.Rounds}번 다시 시작하며 확인).";
+        else
+            S.Conclusion = $"모두 다시 켠 뒤에도 {PassMinutes}분씩 버텼습니다 (멈춤이 다시 나오지 않음). 모두 원래대로 되돌렸습니다. 또 멈추면 기록과 함께 다시 시작하세요.";
+        Note(S.Culprits.Count > 0 ? "자동 범인 찾기 끝: " + names : "자동 범인 찾기 끝: 범인 없음");
+        await StopAsync(keepCulpritOff: S.Culprits.Count > 0);
+        S.Phase = "done"; Save();
+        H.Notify(S.Culprits.Count > 0 ? "멈춤 범인을 찾았습니다" : "멈춤 범인 찾기 끝", S.Conclusion, S.Culprits.Count > 0, "repair", true);
     }
 
     /// <summary>멈춘 뒤 켜진 이번 부팅: 시험하던(의심) 서비스를 바로 멈춰서 또 멈추지 않게</summary>
@@ -401,6 +540,14 @@ public sealed class BootHunt
         if (!s.Active) return s.Conclusion.Length > 0 ? s.Conclusion : s.All.Count > 0 ? $"후보 {s.All.Count}개 (의심 높음 {s.All.Count(i => i.Risk == 2)}개). 자동으로 찾거나, 아래에서 골라 직접 꺼 보세요." : "진행 중이 아닙니다. '목록 불러오기'를 누르면 켜지는 프로그램을 보여 줍니다.";
         if (s.Phase == "manual") return $"직접 고른 모드: {s.ManualOff.Count}개를 꺼 둠. 다시 켠 뒤 멈추는지 보세요. 멈추지 않으면 범인은 꺼 둔 것 중에 있습니다.";
         if (s.Phase == "clean") return $"1단계: 후보 {s.All.Count}개를 모두 끈 상태로 시험 중 — " + (s.TestBoot == null ? "PC 를 다시 시작하세요." : s.Passed ? "통과" : $"켠 뒤 {PassMinutes}분 동안 멈추지 않으면 다음 단계로 넘어갑니다.");
+        if (s.Phase == "auto")
+        {
+            string stage = s.RebootAt is DateTime r ? (r > DateTime.Now ? $"{(int)Math.Ceiling((r - DateTime.Now).TotalSeconds)}초 뒤 자동 재시작" : "곧 다시 시작합니다")
+                : s.TestBoot == null ? (s.Auto ? "곧 자동으로 다시 시작합니다." : "PC 를 다시 시작하세요.")
+                : s.Passed ? "통과"
+                : s.PassDue is DateTime d ? $"시험 중 — 멈추지 않고 {Math.Max(0, (int)Math.Ceiling((d - DateTime.Now).TotalMinutes))}분 더 지나면 통과" : "시험 중";
+            return $"자동 시험 {s.Rounds}번째{(s.Auto ? "" : " (자동 재시작 꺼짐)")}: 괜찮은 것 {s.Good.Count} · 이번 시험 {s.Batch.Count} · 남은 후보 {s.Queue.Count + s.Suspects.Count}" + (s.Culprits.Count > 0 ? $" · 범인 후보 {s.Culprits.Count}" : "") + " — " + stage;
+        }
         return $"좁히는 중: 남은 후보 {s.Suspects.Count}개 · 괜찮은 것 {s.Good.Count}개 · 이번 시험 {s.Batch.Count}개 — " +
                (s.TestBoot == null ? "다음에 PC 를 켤 때 시험합니다." : $"켠 뒤 {PassMinutes}분 동안 멈추지 않으면 통과");
     }

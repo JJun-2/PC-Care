@@ -40,7 +40,7 @@ public sealed class RepairPage : Page
 
         // ---- 부팅 후 몇 분 안에 멈출 때: 켜고 끄며 범인 찾기 ----
         var hunt = new Card("부팅하고 몇 분 안에 멈출 때: 범인 찾기",
-            "기록에 원인이 안 남는 멈춤용. 아래 목록은 PC 를 켤 때 같이 켜지는 타사 프로그램입니다 (의심 높은 것이 위). 자동: '자동 범인 찾기'를 누르면 모두 끈 뒤, PC 가 15분을 버틸 때마다 절반씩 다시 켜 보며 범인을 좁힙니다 (하실 일은 멈추면 강제로 다시 켜는 것뿐). 직접: 의심 가는 것에 체크하고 '체크한 것 끄기' → 다시 켜서 멈추는지 보세요.");
+            "기록에 원인이 안 남는 멈춤용. 아래 목록은 PC 를 켤 때 같이 켜지는 타사 프로그램입니다 (의심 높은 것이 위). 완전 자동: 모두 끈 뒤, 의심 낮은 것부터 몇 개씩 켜 보고 정해 둔 시간 동안 멈추지 않으면 PC 를 저절로 다시 시작해 다음 것을 켭니다. 멈추면 그 묶음을 반으로 줄여 가며 범인을 찾습니다 (하실 일은 멈추면 전원 버튼으로 강제로 다시 켜는 것뿐). 반자동: 다시 시작은 직접. 직접: 의심 가는 것에 체크하고 '체크한 것 끄기' → 다시 켜서 멈추는지 보세요.");
         var huntState = Theme.Lbl(H.Hunt.Summary(), Theme.Bold, Theme.Text);
         var huntList = new DarkList(("상태", 120), ("이름", 220), ("종류", 70), ("회사", 130), ("하는 일", 240), ("멈춤 의심", 80), ("메모리", 70)) { CheckBoxes = true, Height = Theme.S(300), SaveKey = "hunt.list" };
         var huntInfo = Theme.Lbl("줄을 누르면 그 프로그램이 무엇인지, 왜 의심하는지 나옵니다.", Theme.Base, Theme.Sub);
@@ -57,7 +57,7 @@ public sealed class RepairPage : Page
                 var it = new ListViewItem(new[] { st, i.Name, kind, i.Company, i.Role, i.Risk switch { 2 => "높음", 1 => "중간", _ => "낮음" }, i.MemMB > 0 ? $"{i.MemMB:0}MB" : "" })
                 { Tag = i, UseItemStyleForSubItems = false, Checked = checkedKeys.Contains(BootHunt.Key(i)) };
                 foreach (ListViewItem.ListViewSubItem si in it.SubItems) si.ForeColor = Theme.Text;
-                it.SubItems[0].ForeColor = st.StartsWith("범인") || st.StartsWith("끌 수 없음") ? Theme.Bad : st.StartsWith("꺼 둠") || st.StartsWith("의심") ? Theme.Warn : st.StartsWith("괜찮음") ? Theme.Good : Theme.Sub;
+                it.SubItems[0].ForeColor = st.StartsWith("범인") || st.StartsWith("끌 수 없음") ? Theme.Bad : st.StartsWith("꺼 둠") || st.StartsWith("의심") || st.StartsWith("순서") ? Theme.Warn : st.StartsWith("괜찮음") ? Theme.Good : Theme.Sub;
                 it.SubItems[5].ForeColor = i.Risk == 2 ? Theme.Bad : i.Risk == 1 ? Theme.Warn : Theme.Good;
                 huntList.Items.Add(it);
             }
@@ -82,6 +82,10 @@ public sealed class RepairPage : Page
         Action onHunt = () => { if (IsHandleCreated && !IsDisposed) BeginInvoke(new Action(ShowHunt)); };
         H.Hunt.Changed += onHunt;
         Disposed += (_, _) => H.Hunt.Changed -= onHunt;
+        var huntTick = new System.Windows.Forms.Timer { Interval = 10000 }; // 남은 시간·재시작 카운트다운만 새로 씀
+        huntTick.Tick += (_, _) => { if (!IsDisposed && H.Hunt.State.Active) huntState.Text = H.Hunt.Summary(); };
+        huntTick.Start();
+        Disposed += (_, _) => huntTick.Dispose();
         List<string> Checked() => huntList.Items.Cast<ListViewItem>().Where(i => i.Checked).Select(i => BootHunt.Key((HuntItem)i.Tag)).ToList();
         hunt.Add(huntState);
         hunt.Add(Theme.Row(
@@ -90,14 +94,27 @@ public sealed class RepairPage : Page
             Theme.Btn("체크 모두 해제", (_, _) => { foreach (ListViewItem it in huntList.Items) it.Checked = false; }, false, "")));
         hunt.Add(huntList);
         hunt.Add(huntInfo);
+        var passBox = Theme.Combo(new[] { "5분", "10분", "15분", "30분" }, 90); passBox.SelectedIndex = 2;
+        var passLbl = Theme.Lbl("멈추지 않고 버텨야 통과:", Theme.Base, Theme.Sub);
         hunt.Add(Theme.Row(
-            Theme.Btn("자동 범인 찾기 시작 (모두 끄기)", async (_, _) =>
+            passLbl, passBox,
+            Theme.Btn("완전 자동 범인 찾기 (재시작까지 자동)", async (_, _) =>
+            {
+                int min = new[] { 5, 10, 15, 30 }[Math.Max(0, passBox.SelectedIndex)];
+                if (!DarkDialog.Confirm(Owner, "완전 자동 범인 찾기", $"복원 지점을 만든 뒤 목록의 프로그램을 모두 끄고 90초 뒤 PC 를 저절로 다시 시작합니다. 그 뒤로는 PC 가 {min}분 동안 멈추지 않을 때마다 의심 낮은 것부터 몇 개씩 켜고, 또 저절로 다시 시작하며 범인을 찾습니다.\n\n• 다시 시작은 2분 전에 알리고, 저장하지 않은 작업을 강제로 닫지는 않습니다. 취소하려면 '자동 재시작 취소'.\n• 멈추면 전원 버튼으로 강제로 다시 켜세요. 그다음은 PC Care 가 이어서 합니다.\n• Windows 로그인 화면에서는 직접 로그인해야 이어집니다 (자동 로그인이면 필요 없음).\n• 'Windows 시작할 때 관리자 권한으로 자동 실행'이 켜집니다. 백신·회사 보안 프로그램도 잠시 꺼질 수 있습니다 (회사 규정이 있으면 전산 담당자와 상의하세요). 시작할까요?")) return;
+                huntRes.Text = "준비 중…"; Relayout();
+                huntRes.Text = await H.Hunt.StartAsync(m => BeginInvoke(new Action(() => { huntRes.Text = m; Relayout(); })), true, min);
+                ShowHunt();
+            }, true, "\uE768"),
+            Theme.Btn("자동 재시작 취소", async (_, _) => { huntRes.Text = await H.Hunt.CancelRebootAsync(); ShowHunt(); }, false, "\uE711")));
+        hunt.Add(Theme.Row(
+            Theme.Btn("반자동 시작 (재시작은 내가)", async (_, _) =>
             {
                 if (!DarkDialog.Confirm(Owner, "멈춤 범인 찾기", "복원 지점을 만든 뒤 목록의 프로그램을 모두 끕니다. 백신·회사 보안 프로그램도 잠시 꺼질 수 있습니다 (회사 규정이 있으면 전산 담당자와 상의하세요).\n그 뒤로는 PC Care 가 알아서 절반씩 켜 보며 범인을 찾고, 찾으면 범인만 꺼 두고 나머지는 되돌립니다. 시작할까요?")) return;
                 huntRes.Text = "준비 중…"; Relayout();
                 huntRes.Text = await H.Hunt.StartAsync(m => BeginInvoke(new Action(() => { huntRes.Text = m; Relayout(); })));
                 ShowHunt();
-            }, true, "\uE721"),
+            }, false, "\uE721"),
             Theme.Btn("모두 끄고 직접 켜 보기", async (_, _) =>
             {
                 if (H.Hunt.State.All.Count == 0) await H.Hunt.PreviewAsync();

@@ -22,6 +22,18 @@ static class T {
     File.WriteAllText(Path.Combine(dir, "boothunt.json"), JsonSerializer.Serialize(st));
     return (h, null, items); }
 
+  static bool IsOn(BootHunt b, HuntItem i) { var st = b.StatusOf(i); return st == "괜찮음 (켬)" || st == "시험 중 (켬)" || st == "켜져 있음"; }
+  static string LastCfg(string svc) { var c = Shell.Calls.LastOrDefault(x => x.StartsWith("sc.exe config \"" + svc + "\"") || x.StartsWith("config \"" + svc + "\"")); if (c == null) return "(없음)"; var k = c.IndexOf("start= "); return c[(k + 7)..]; }
+  // 가짜 PC: 켜진 범인이 하나라도 있으면 그 시험 부팅은 멈춤. 후보 41개를 모두 끈 상태(1단계)에서 시작
+  static (int reboots, int guard) Auto(string root, string name, string[] bad, out BootHunt bOut, out AppHost hOut)
+  { var (h, _, _) = Setup(Path.Combine(root, name)); var b = Load(h); hOut = h; bOut = b; b.State.Auto = true; var badSet = bad.ToHashSet(); int guard = 0;
+    foreach (var e in h.Startup.Entries) e.Enabled = true; // 시작 프로그램은 원래 켜져 있던 것
+    while (b.State.Active && guard++ < 80) {
+      b.State.TestBoot = DateTime.Now;
+      bool froze = b.State.All.Any(i => badSet.Contains(BootHunt.Key(i)) && IsOn(b, i) && !(i.Kind == "run" && false));
+      // 시작 프로그램은 실제 켜짐 여부로 판단 (가짜 레지스트리)
+      b.DecideAsync(froze).GetAwaiter().GetResult(); }
+    return (Shell.Calls.Count(c => c.StartsWith("shutdown.exe /r /t")), guard); }
   static BootHunt Load(AppHost h) => new BootHunt(h);
 
   static int Main() {
@@ -78,6 +90,48 @@ static class T {
     { var (h, _, _) = Setup(Path.Combine(root, "e")); var b = Load(h); SysInfo.IsAdmin = false;
       var msg = b.ManualAsync(new[] { "run:StartApp2" }, false).GetAwaiter().GetResult(); SysInfo.IsAdmin = true;
       Check("'관리자 권한이 필요합니다' 안내", msg.Contains("관리자 권한")); }
+    // ---- 완전 자동 모드: 가짜 PC 가 '범인이 켜져 있으면 멈춘다'는 규칙으로 동작
+    Console.WriteLine("시나리오 F: 완전 자동 — 범인 1개 (svc17), 후보 41개");
+    { var r = Auto(root, "f", new[] { "svc:svc17" }, out var b, out var h);
+      Check("범인이 svc17 하나로 확정", b.State.Culprits.SequenceEqual(new[] { "svc:svc17" }), string.Join(",", b.State.Culprits));
+      Check("끝나면 진행 중 아님 + 결론 문구", !b.State.Active && b.State.Conclusion.Contains("범인을 찾았습니다"), b.State.Conclusion);
+      Check("범인만 꺼 두고(disabled) 나머지 서비스는 원래대로(auto)", LastCfg("svc17") == "disabled" && Enumerable.Range(0, 30).Where(n => n != 17).All(n => LastCfg("svc" + n) == "auto") && LastCfg("SampleSvc1") == "delayed-auto");
+      Check("시험 때마다 shutdown /r 로 자동 재시작 예약", r.reboots >= 4 && Shell.Calls.Count(c => c.StartsWith("shutdown.exe /r /t")) == r.reboots, r.reboots.ToString());
+      Check("재시작 횟수가 후보 41개에 비해 적음 (20번 이하)", r.reboots <= 20, r.reboots.ToString());
+      Console.WriteLine($"  자동 재시작 {r.reboots}번 · 결론: {b.State.Conclusion}"); }
+    Console.WriteLine("시나리오 G: 완전 자동 — 범인 2개 (의심 낮은 svc3 + 의심 높은 SecTray), 하나 찾아도 끝까지");
+    { var r = Auto(root, "g", new[] { "svc:svc3", "run:SecTray" }, out var b, out var h);
+      Check("범인 2개 모두 찾음", b.State.Culprits.OrderBy(x => x).SequenceEqual(new[] { "run:SecTray", "svc:svc3" }), string.Join(",", b.State.Culprits));
+      Check("두 범인만 꺼진 채", !h.Startup.Entries.First(e => e.Name == "SecTray").Enabled && h.Startup.Entries.Where(e => e.Name != "SecTray").All(e => e.Enabled) && LastCfg("svc3") == "disabled" && LastCfg("svc4") == "auto");
+      Console.WriteLine($"  자동 재시작 {r.reboots}번"); }
+    Console.WriteLine("시나리오 H: 완전 자동 — 켜도 멈추지 않음 (범인 없음)");
+    { var r = Auto(root, "h", new string[0], out var b, out var h);
+      Check("범인 없음 결론 + 모두 원래대로", !b.State.Active && b.State.Culprits.Count == 0 && b.State.Conclusion.Contains("멈춤이 다시 나오지 않음") && h.Startup.Entries.All(e => e.Enabled) && Enumerable.Range(0, 30).All(n => LastCfg("svc" + n) == "auto"), b.State.Conclusion);
+      Console.WriteLine($"  자동 재시작 {r.reboots}번"); }
+    Console.WriteLine("시나리오 I: 완전 자동 — 모두 끈 상태에서도 멈춤 (프로그램 탓 아님)");
+    { var (h, _, _) = Setup(Path.Combine(root, "i")); var b = Load(h); b.State.Auto = true; b.State.TestBoot = DateTime.Now;
+      b.DecideAsync(true).GetAwaiter().GetResult();
+      Check("프로그램 탓 아님 결론 + 끝남 + 재시작 예약 없음", !b.State.Active && b.State.Conclusion.Contains("프로그램 탓이 아닙니다") || b.State.Conclusion.Contains("스스로 꺼지지 않는"), b.State.Conclusion);
+      Check("자동 재시작 예약 안 함", !Shell.Calls.Any(c => c.StartsWith("shutdown.exe /r"))); }
+    Console.WriteLine("시나리오 K: 완전 자동 시작 버튼 (모두 끄고 → 자동 실행 등록 → 90초 뒤 재시작 예약)");
+    { var dir = Path.Combine(root, "k"); Directory.CreateDirectory(dir); Environment.SetEnvironmentVariable("HUNT_DATA", dir); Shell.Calls.Clear();
+      var h = new AppHost(); foreach (var n in new[] { "AAA", "BBB" }) h.Startup.Entries.Add(new StartupEntry { Name = n, Location = "사용자 레지스트리", Enabled = true }); var b = Load(h);
+      var msg = b.StartAsync(null, true, 10).GetAwaiter().GetResult(); Console.WriteLine("  화면 메시지: " + msg);
+      Check("모두 끔 + 1단계 + 자동 켜짐 + 시험 시간 10분", b.State.Phase == "clean" && b.State.Auto && b.State.PassMin == 10 && h.Startup.Entries.All(e => !e.Enabled));
+      Check("관리자 자동 실행 등록", h.AutoStart.Enabled == 1 && h.S.AutoStart && h.S.AutoStartElevated);
+      Check("복원 지점 뒤 90초 재시작 예약", Shell.Calls.Any(c => c.StartsWith("shutdown.exe /r /t 90")) && b.State.RebootAt != null);
+      Check("안내문이 10분 기준", msg.Contains("10분"), msg); }
+    Console.WriteLine("시나리오 J: 자동 재시작 취소 / 한도");
+    { var (h, _, _) = Setup(Path.Combine(root, "j")); var b = Load(h); b.State.Auto = true; b.State.TestBoot = DateTime.Now;
+      b.DecideAsync(false).GetAwaiter().GetResult();
+      Check("통과 뒤 재시작이 예약됨", b.State.RebootAt != null && Shell.Calls.Any(c => c.StartsWith("shutdown.exe /r /t 120")) && b.Summary().Contains("초 뒤 자동 재시작"), b.Summary());
+      var m = b.CancelRebootAsync().GetAwaiter().GetResult(); Console.WriteLine("  화면 메시지: " + m);
+      Check("취소하면 shutdown /a, 예약 비움, 자동 끔, 상태는 유지", Shell.Calls.Contains("shutdown.exe /a") && b.State.RebootAt == null && !b.State.Auto && b.State.Active && b.State.Phase == "auto");
+      b.State.Auto = true; b.State.Rounds = 40; Shell.Calls.Clear(); b.State.TestBoot = DateTime.Now;
+      b.DecideAsync(false).GetAwaiter().GetResult();
+      Check("40번 한도에 이르면 자동 재시작 안 하고 멈춤", !Shell.Calls.Any(c => c.StartsWith("shutdown.exe /r")) && !b.State.Auto, string.Join("|", Shell.Calls.Take(3)));
+      b.StopAsync(false).GetAwaiter().GetResult();
+      Check("그만두기 → 모두 원래대로, 자동 끔", !b.State.Active && !b.State.Auto); }
     Console.WriteLine(fails == 0 ? "\n=== 모든 시험 통과 ===" : $"\n=== 실패 {fails}건 ===");
     try { Directory.Delete(root, true); } catch { }
     return fails == 0 ? 0 : 1;
