@@ -5,7 +5,7 @@
     버전을 올릴 때는 아래 Version 한 줄과 CHANGELOG.md 만 수정하면 됩니다.
   -->
   <PropertyGroup>
-    <Version>1.27.1</Version>
+    <Version>1.27.4</Version>
     <!-- 배포용 업데이트 주소 (release 스크립트가 채움). 이 주소가 들어간 exe 를 받은 PC 는 자동으로 업데이트됩니다 -->
     <UpdateFeedUrl Condition="'$(UpdateFeedUrl)' == ''"></UpdateFeedUrl>
     <UpdatePublicKey Condition="'$(UpdatePublicKey)' == ''"></UpdatePublicKey>

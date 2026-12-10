@@ -311,6 +311,10 @@ public sealed class AppSettings
     public string SpecTier { get; set; } = "";
     public DateTime LastSpecScan { get; set; }
     public string SpecSummary { get; set; } = "";
+    /// <summary>'사양에 맞게 설정'에서 사용자가 체크를 뺀 항목 이름 (다시 검사해도 그대로 유지, 부품 정보는 아님)</summary>
+    public List<string> SpecSkipped { get; set; } = new();
+    /// <summary>"사양을 다시 검사해 보세요" 안내를 마지막으로 보낸 날 (한 달에 한 번만)</summary>
+    public DateTime LastSpecNudge { get; set; }
     public List<string> WidgetActions { get; set; } = new() { "opt.oneclick", "mem.clean", "game.toggle", "disk.quick", "backup.now", "sys.explorer" };
 
     // 자동 관리

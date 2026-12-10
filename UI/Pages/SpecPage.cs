@@ -40,11 +40,14 @@ public sealed class SpecPage : Page
 
     public override void OnShow()
     {
-        if (H.Spec.Last != null) Show(H.Spec.Last);
+        // 저장된 검사 결과가 있으면 껐다 켜도 그대로 보여 줌 ('사양 다시 검사'를 누를 때만 바뀜)
+        var last = H.Spec.Last;
+        if (last != null) Show(last, H.Spec.ScannedAt);
         else
         {
-            _tier.Text = string.IsNullOrEmpty(St.SpecTier) ? "아직 검사하지 않았습니다" : $"지난 검사: {St.SpecSummary}";
-            _reasons.Text = St.LastSpecScan == default ? "검사는 10초 정도 걸립니다." : $"검사한 날: {St.LastSpecScan:yyyy-MM-dd HH:mm}";
+            _tier.Text = "아직 검사하지 않았습니다";
+            _reasons.Text = "검사는 10초 정도 걸립니다. 결과는 이 PC 안에만 저장됩니다.";
+            _scan.Text = "사양 검사 시작"; _scan.Invalidate();
         }
         Relayout();
     }
@@ -56,7 +59,7 @@ public sealed class SpecPage : Page
         try
         {
             var spec = await H.Spec.ScanAsync(s => BeginInvoke(new Action(() => { _status.Text = s; Relayout(); })));
-            Show(spec);
+            Show(spec, H.Spec.ScannedAt);
             task.Result = $"이 PC 는 {spec.TierName}";
             task.Dispose();
             if (offerApply) ApplyFor(spec);
@@ -69,18 +72,23 @@ public sealed class SpecPage : Page
     {
         if (spec == null) return;
         var changes = H.Spec.Recommend(spec);
-        using var d = new SpecApplyDialog(spec, changes);
+        using var d = new SpecApplyDialog(spec, changes, St.SpecSkipped.ToHashSet());
         if (d.ShowDialog(Owner) == DialogResult.OK)
         {
-            int n = H.Spec.ApplyChanges(changes);
+            // 체크를 뺀 항목은 기억 (이번에 안 나온 항목의 예전 선택도 그대로 둠 → 부품을 바꿔 다시 검사해도 유지)
+            var shown = d.ShownTitles.ToHashSet();
+            St.SpecSkipped = St.SpecSkipped.Where(t => !shown.Contains(t)).Concat(d.UncheckedTitles).Distinct().ToList();
+            H.Save();
+            int n = H.Spec.ApplyChanges(d.Chosen);
             _status.Text = $"{n}개 설정을 이 PC 사양에 맞게 바꿨습니다.";
             _status.ForeColor = Theme.Good;
             Relayout();
         }
     }
 
-    void Show(PcSpec s)
+    void Show(PcSpec s, DateTime scannedAt)
     {
+        _scan.Text = "사양 다시 검사"; _scan.Invalidate();
         _apply.Enabled = true;
         _tier.Text = $"이 PC 는 {s.TierName} 입니다";
         _tier.ForeColor = s.Tier == "high" ? Theme.Good : s.Tier == "low" ? Theme.Warn : Theme.Accent;
@@ -115,7 +123,8 @@ public sealed class SpecPage : Page
             _mon.Items.Add(new ListViewItem(new[] { $"모니터 {i + 1}{(m.Primary ? " (주)" : "")}", $"{m.Width}×{m.Height}", $"{m.Hz}Hz", $"{m.ScalePercent}%" }));
         }
         _mon.Height = Theme.S(40 + _mon.Items.Count * 24);
-        _status.Text = $"검사한 시각: {DateTime.Now:HH:mm:ss}";
+        _status.Text = $"검사한 시각: {(scannedAt == default ? "-" : scannedAt.ToString("yyyy-MM-dd HH:mm"))}  ·  '사양 다시 검사'를 누르기 전까지 이 내용을 그대로 보여 줍니다 (메모리 사용률·켜둔 시간은 검사 당시 값). 검사 결과는 이 PC 안에만 저장되고 밖으로 보내지 않습니다.";
+        _status.ForeColor = Theme.Sub;
         Relayout();
     }
 }

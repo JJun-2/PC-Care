@@ -76,8 +76,53 @@ public sealed class SpecChange
 public sealed class SpecService
 {
     readonly AppHost H;
-    public PcSpec Last { get; private set; }
     public SpecService(AppHost h) => H = h;
+
+    // ---- 검사 결과 보관 (사용자 PC 안에서만) ----
+    // 부품·모델 정보라서 설정 파일(백업·내보내기·USB 휴대용 폴더로 따라다닐 수 있음)에 넣지 않고,
+    // 이 PC 전용 폴더(LocalApplicationData)의 별도 파일에만 저장합니다. 업로드·메일·'내 PC들' 공유 어디에도 쓰지 않습니다.
+    static string CachePath => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), AppInfo.InternalName, "local", "spec-cache.json");
+
+    sealed class SpecCache { public int V { get; set; } = 1; public DateTime ScannedAt { get; set; } public PcSpec Spec { get; set; } }
+
+    PcSpec _last; bool _loaded;
+    /// <summary>마지막 검사 결과. 프로그램을 껐다 켜도 '다시 검사'를 누르기 전까지 그대로 유지</summary>
+    public PcSpec Last { get { if (!_loaded) { _loaded = true; LoadCache(); } return _last; } private set { _last = value; _loaded = true; } }
+    /// <summary>마지막으로 검사한 시각 (검사한 적 없으면 default)</summary>
+    public DateTime ScannedAt { get { _ = Last; return _scannedAt; } }
+    DateTime _scannedAt;
+
+    void LoadCache()
+    {
+        try
+        {
+            if (!File.Exists(CachePath)) return;
+            var c = JsonSerializer.Deserialize<SpecCache>(File.ReadAllText(CachePath, System.Text.Encoding.UTF8));
+            if (c?.Spec == null || c.V != 1) return;
+            _last = c.Spec; _scannedAt = c.ScannedAt;
+        }
+        catch (Exception ex) { Log.Error("사양 검사 결과 읽기", ex); }   // 깨진 파일이면 없는 것으로 (다시 검사하면 됨)
+    }
+
+    void SaveCache(PcSpec s, DateTime at)
+    {
+        try
+        {
+            var dir = Path.GetDirectoryName(CachePath);
+            Directory.CreateDirectory(dir);
+            var tmp = CachePath + ".tmp";
+            File.WriteAllText(tmp, JsonSerializer.Serialize(new SpecCache { ScannedAt = at, Spec = s }), System.Text.Encoding.UTF8);
+            File.Move(tmp, CachePath, true);   // 쓰다 꺼져도 예전 파일이 남도록 바꿔치기
+        }
+        catch (Exception ex) { Log.Error("사양 검사 결과 저장", ex); }
+    }
+
+    /// <summary>저장된 검사 결과를 지움 (설정 &gt; 개인정보 정리 등에서 쓸 수 있음)</summary>
+    public void ForgetLocal()
+    {
+        try { if (File.Exists(CachePath)) File.Delete(CachePath); } catch { }
+        _last = null; _scannedAt = default; _loaded = true;
+    }
 
     public async Task<PcSpec> ScanAsync(Action<string> progress = null)
     {
@@ -171,8 +216,10 @@ $mon = Get-CimInstance -Namespace root\cimv2 Win32_VideoController | ForEach-Obj
         P("등급 판정 중...");
         Classify(s);
         Last = s;
+        _scannedAt = DateTime.Now;
+        SaveCache(s, _scannedAt);
         H.S.SpecTier = s.Tier;
-        H.S.LastSpecScan = DateTime.Now;
+        H.S.LastSpecScan = _scannedAt;
         H.S.SpecSummary = $"{s.TierName} · {s.Cpu} · RAM {SysInfo.Gb(s.RamBytes)} · {s.BestGpu}";
         H.Save();
         Log.Act("사양 검사: " + H.S.SpecSummary);

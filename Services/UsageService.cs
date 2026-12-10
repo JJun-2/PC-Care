@@ -238,15 +238,11 @@ public sealed class UsageService
             changes.Add($"점검 알림을 자주 넘기셔서 {s.PeriodicCheckHours}시간마다로 줄임");
         }
 
-        // 6) 한 달에 한 번 사양 다시 검사 (부품 교체 감지)
-        if ((DateTime.Now - s.LastSpecScan).TotalDays >= 30)
+        // 6) 사양은 사용자가 '다시 검사'를 눌러야만 바뀜. 한 달이 지나면 안내만 한 번 보냄 (부품을 바꿨다면 다시 검사하라고)
+        if (H.Spec.ScannedAt != default && (DateTime.Now - H.Spec.ScannedAt).TotalDays >= 30 && (DateTime.Now - s.LastSpecNudge).TotalDays >= 30)
         {
-            string oldTier = s.SpecTier;
-            _ = H.Spec.ScanAsync().ContinueWith(t =>
-            {
-                if (t.IsCompletedSuccessfully && oldTier != "" && t.Result.Tier != oldTier)
-                    H.Notify("사양 변경 감지", $"PC 등급이 {t.Result.TierName}(으)로 바뀌었습니다. 'PC 사양' 화면에서 맞춤 설정을 다시 해보세요.", false, "spec");
-            });
+            s.LastSpecNudge = DateTime.Now;
+            H.Notify("사양 검사한 지 한 달이 넘었습니다", "부품을 바꾸거나 업그레이드했다면 'PC 사양' 화면에서 '사양 다시 검사'를 눌러 주세요. 누르기 전까지는 지난 검사 내용이 그대로 보입니다.", false, "spec");
         }
 
         foreach (var c in changes) Note(c);
