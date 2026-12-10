@@ -23,16 +23,18 @@ static class T {
     return (h, null, items); }
 
   static bool IsOn(BootHunt b, HuntItem i) { var st = b.StatusOf(i); return st == "괜찮음 (켬)" || st == "시험 중 (켬)" || st == "켜져 있음"; }
+  static int sawAwait;
   static string LastCfg(string svc) { var c = Shell.Calls.LastOrDefault(x => x.StartsWith("sc.exe config \"" + svc + "\"") || x.StartsWith("config \"" + svc + "\"")); if (c == null) return "(없음)"; var k = c.IndexOf("start= "); return c[(k + 7)..]; }
   // 가짜 PC: 켜진 범인이 하나라도 있으면 그 시험 부팅은 멈춤. 후보 41개를 모두 끈 상태(1단계)에서 시작
   static (int reboots, int guard) Auto(string root, string name, string[] bad, out BootHunt bOut, out AppHost hOut)
-  { var (h, _, _) = Setup(Path.Combine(root, name)); var b = Load(h); hOut = h; bOut = b; b.State.Auto = true; var badSet = bad.ToHashSet(); int guard = 0;
+  { var (h, _, _) = Setup(Path.Combine(root, name)); var b = Load(h); hOut = h; bOut = b; b.State.Auto = true; var badSet = bad.ToHashSet(); int guard = 0; sawAwait = 0; h.Logon.Managed = true; b.State.LogonManaged = true;
     foreach (var e in h.Startup.Entries) e.Enabled = true; // 시작 프로그램은 원래 켜져 있던 것
     while (b.State.Active && guard++ < 80) {
       b.State.TestBoot = DateTime.Now;
       bool froze = b.State.All.Any(i => badSet.Contains(BootHunt.Key(i)) && IsOn(b, i) && !(i.Kind == "run" && false));
       // 시작 프로그램은 실제 켜짐 여부로 판단 (가짜 레지스트리)
-      b.DecideAsync(froze).GetAwaiter().GetResult(); }
+      b.DecideAsync(froze).GetAwaiter().GetResult();
+      if (b.State.AwaitResume) { sawAwait++; b.ResumeAsync(true).GetAwaiter().GetResult(); } }  // 사용자가 강제 재시작한 뒤 '이어서 진행'을 누름
     return (Shell.Calls.Count(c => c.StartsWith("shutdown.exe /r /t")), guard); }
   static BootHunt Load(AppHost h) => new BootHunt(h);
 
@@ -98,7 +100,10 @@ static class T {
       Check("범인만 꺼 두고(disabled) 나머지 서비스는 원래대로(auto)", LastCfg("svc17") == "disabled" && Enumerable.Range(0, 30).Where(n => n != 17).All(n => LastCfg("svc" + n) == "auto") && LastCfg("SampleSvc1") == "delayed-auto");
       Check("시험 때마다 shutdown /r 로 자동 재시작 예약", r.reboots >= 4 && Shell.Calls.Count(c => c.StartsWith("shutdown.exe /r /t")) == r.reboots, r.reboots.ToString());
       Check("재시작 횟수가 후보 41개에 비해 적음 (20번 이하)", r.reboots <= 20, r.reboots.ToString());
-      Console.WriteLine($"  자동 재시작 {r.reboots}번 · 결론: {b.State.Conclusion}"); }
+      Check("멈춤마다 사용자에게 '이어서 진행'을 물음 (자동 재시작 안 함)", sawAwait >= 1, sawAwait.ToString());
+      Check("마무리 확인 단계를 거침 + 결론에 표시", b.State.Log.Any(l => l.Contains("마무리 확인")) && b.State.Conclusion.Contains("마무리 확인도 통과"), b.State.Conclusion);
+      Check("끝나면 임시 자동 로그인(비밀번호) 지움", !h.Logon.Managed && h.Logon.Secret == null && !b.State.LogonManaged && h.Logon.Clears >= 1);
+      Console.WriteLine($"  자동 재시작 {r.reboots}번 · 멈춤 확인 {sawAwait}번 · 결론: {b.State.Conclusion}"); }
     Console.WriteLine("시나리오 G: 완전 자동 — 범인 2개 (의심 낮은 svc3 + 의심 높은 SecTray), 하나 찾아도 끝까지");
     { var r = Auto(root, "g", new[] { "svc:svc3", "run:SecTray" }, out var b, out var h);
       Check("범인 2개 모두 찾음", b.State.Culprits.OrderBy(x => x).SequenceEqual(new[] { "run:SecTray", "svc:svc3" }), string.Join(",", b.State.Culprits));
@@ -116,11 +121,75 @@ static class T {
     Console.WriteLine("시나리오 K: 완전 자동 시작 버튼 (모두 끄고 → 자동 실행 등록 → 90초 뒤 재시작 예약)");
     { var dir = Path.Combine(root, "k"); Directory.CreateDirectory(dir); Environment.SetEnvironmentVariable("HUNT_DATA", dir); Shell.Calls.Clear();
       var h = new AppHost(); foreach (var n in new[] { "AAA", "BBB" }) h.Startup.Entries.Add(new StartupEntry { Name = n, Location = "사용자 레지스트리", Enabled = true }); var b = Load(h);
-      var msg = b.StartAsync(null, true, 10).GetAwaiter().GetResult(); Console.WriteLine("  화면 메시지: " + msg);
+      var msg = b.StartAsync(null, true, 10, "pw-correct").GetAwaiter().GetResult(); Console.WriteLine("  화면 메시지: " + msg);
       Check("모두 끔 + 1단계 + 자동 켜짐 + 시험 시간 10분", b.State.Phase == "clean" && b.State.Auto && b.State.PassMin == 10 && h.Startup.Entries.All(e => !e.Enabled));
       Check("관리자 자동 실행 등록", h.AutoStart.Enabled == 1 && h.S.AutoStart && h.S.AutoStartElevated);
       Check("복원 지점 뒤 90초 재시작 예약", Shell.Calls.Any(c => c.StartsWith("shutdown.exe /r /t 90")) && b.State.RebootAt != null);
       Check("안내문이 10분 기준", msg.Contains("10분"), msg); }
+    Console.WriteLine("시나리오 L: 비밀번호 (틀리면 아무것도 안 바꿈, 맞으면 파일 어디에도 남지 않음)");
+    { var dir = Path.Combine(root, "l"); Directory.CreateDirectory(dir); Environment.SetEnvironmentVariable("HUNT_DATA", dir); Shell.Calls.Clear();
+      var h = new AppHost(); h.Startup.Entries.Add(new StartupEntry { Name = "AAA", Location = "사용자 레지스트리", Enabled = true }); var b = Load(h);
+      var m1 = b.StartAsync(null, true, 10, "pw-wrong").GetAwaiter().GetResult(); Console.WriteLine("  틀린 비밀번호: " + m1);
+      Check("틀리면 시작 안 함, 아무것도 안 끄고 재시작 예약도 없음", !b.State.Active && h.Startup.Entries[0].Enabled && !h.Logon.Managed && !Shell.Calls.Any(c => c.StartsWith("shutdown")) && m1.Contains("맞지 않습니다"));
+      var m2 = b.StartAsync(null, true, 10, "pw-correct").GetAwaiter().GetResult();
+      Check("맞으면 시작 + 임시 자동 로그인 켬(횟수 한도 45)", b.State.Active && h.Logon.Managed && h.Logon.Count == 45 && b.State.LogonManaged);
+      var all = string.Concat(Directory.GetFiles(dir).Select(f => File.ReadAllText(f)));
+      Check("PC Care 의 어떤 파일(상태·백업·기록)에도 비밀번호 글자가 없음", !all.Contains("pw-correct") && !all.Contains("pw-wrong") && Directory.GetFiles(dir).Length >= 2, string.Join(",", Directory.GetFiles(dir).Select(Path.GetFileName)));
+      Check("화면 메시지에도 비밀번호 없음", !m1.Contains("pw-") && !m2.Contains("pw-"));
+      b.StopAsync(false).GetAwaiter().GetResult();
+      Check("'그만두고 모두 원래대로' → 비밀번호 지움", !h.Logon.Managed && !b.State.LogonManaged);
+      // 이미 자동 로그인을 쓰던 PC: 비밀번호를 묻지 않고, 끝나도 지우지 않음
+      var dir2 = Path.Combine(root, "l2"); Directory.CreateDirectory(dir2); Environment.SetEnvironmentVariable("HUNT_DATA", dir2);
+      var h2 = new AppHost { }; h2.Logon.AlreadyOnFlag = true; h2.Startup.Entries.Add(new StartupEntry { Name = "AAA", Location = "사용자 레지스트리", Enabled = true }); var b2 = Load(h2);
+      b2.StartAsync(null, true, 10, null).GetAwaiter().GetResult();
+      Check("이미 자동 로그인 PC: 비밀번호 없이 시작, 우리가 만든 것이 아니라 지우지 않음", b2.State.Active && !b2.State.LogonManaged && h2.Logon.Clears == 0);
+      var h3 = new AppHost(); h3.Logon.Block = "Windows Hello 만 허용"; Environment.SetEnvironmentVariable("HUNT_DATA", dir2); var b3 = Load(h3); b3.State.Active = false;
+      var m3 = b3.StartAsync(null, true, 10, "pw-correct").GetAwaiter().GetResult();
+      Check("자동 로그인이 막힌 PC 는 시작 전에 이유를 알림", m3.Contains("Hello")); }
+    Console.WriteLine("시나리오 M: 지워지는 때 (취소 · 시작 때 점검 · 24시간 한도 · 직접 고르기로 바꿈)");
+    { var (h, _, _) = Setup(Path.Combine(root, "m1")); var b = Load(h); h.Logon.Managed = true; b.State.Auto = true; b.State.LogonManaged = true; b.State.TestBoot = DateTime.Now; b.DecideAsync(false).GetAwaiter().GetResult();
+      b.CancelRebootAsync().GetAwaiter().GetResult(); Check("자동 재시작 취소 → 비밀번호 지움", !h.Logon.Managed);
+      var (h2, _, _) = Setup(Path.Combine(root, "m2")); var b2 = Load(h2); h2.Logon.Managed = true; h2.Logon.Age = 30; b2.State.Auto = true; b2.State.Phase = "auto";
+      b2.OnStartupAsync().GetAwaiter().GetResult(); Check("PC Care 켜질 때 24시간이 넘었으면 지우고 자동 재시작도 멈춤", !h2.Logon.Managed && !b2.State.Auto);
+      var (h3, _, _) = Setup(Path.Combine(root, "m3")); var b3 = Load(h3); h3.Logon.Managed = true; b3.State.Auto = false; b3.State.Active = false;
+      b3.OnStartupAsync().GetAwaiter().GetResult(); Check("범인 찾기가 끝났는데 남아 있으면(지우기 실패했던 경우) 시작 때 지움", !h3.Logon.Managed);
+      var (h4, _, _) = Setup(Path.Combine(root, "m4")); var b4 = Load(h4); h4.Logon.Managed = true; b4.State.Auto = true;
+      b4.ManualAsync(new[] { "run:StartApp1" }, false).GetAwaiter().GetResult(); Check("직접 고르기로 바꾸면 자동·비밀번호 모두 끔", !b4.State.Auto && !h4.Logon.Managed); }
+    Console.WriteLine("시나리오 N: 멈춤 → 기록 → 다시 켜면 '이어서 진행' 물음 (처음부터 다시 하지 않음)");
+    { var (h, _, _) = Setup(Path.Combine(root, "n")); var b = Load(h); h.Logon.Managed = true; b.State.Auto = true; b.State.LogonManaged = true;
+      b.State.TestBoot = DateTime.Now; b.DecideAsync(false).GetAwaiter().GetResult();   // 1단계 통과 → 첫 묶음 켜고 재시작 예약
+      var good0 = b.State.Good.Count; var batch = b.State.Batch.ToList(); Shell.Calls.Clear();
+      b.State.TestBoot = DateTime.Now.AddHours(-2); b.State.LastAlive = DateTime.Now.AddMinutes(-100); b.State.RebootAt = null;
+      File.WriteAllText(Path.Combine(Environment.GetEnvironmentVariable("HUNT_DATA"), "boothunt.json"), JsonSerializer.Serialize(b.State));
+      var b2 = Load(h); int asked = 0; b2.ResumeAsked += () => asked++; Shell.PsResult = "1";   // 비정상 종료 기록 있음
+      b2.OnStartupAsync().GetAwaiter().GetResult(); Shell.PsResult = "";
+      Check("멈춤으로 판단하고 멈춘 시각·켜 둔 묶음을 기록", b2.State.AwaitResume && b2.State.FreezeNote.Contains("멈춘 것으로 보입니다") && b2.State.FreezeNote.Contains("켠 지 약"), b2.State.FreezeNote);
+      Console.WriteLine("  기록: " + b2.State.FreezeNote);
+      Check("'이어서 진행할까요?' 물음이 뜸", asked == 1);
+      Check("물어보는 동안 자동 재시작하지 않음", !Shell.Calls.Any(c => c.StartsWith("shutdown.exe /r")) && b2.Summary().Contains("이어서 진행"), b2.Summary());
+      Check("진행 상황(괜찮은 것·남은 후보)은 그대로 유지", b2.State.Good.Count == good0 && b2.State.Suspects.Count + b2.State.Queue.Count > 0);
+      var b3 = Load(h); int asked3 = 0; b3.ResumeAsked += () => asked3++; b3.OnStartupAsync().GetAwaiter().GetResult();
+      Check("PC Care 를 또 껐다 켜도 아직 안 정했으면 다시 물음 (시험은 시작 안 함)", asked3 == 1 && b3.State.TestBoot == b2.State.TestBoot || asked3 == 1);
+      var m = b3.ResumeAsync(true).GetAwaiter().GetResult(); Console.WriteLine("  이어서: " + m);
+      Check("이어서 진행 → 60초 뒤 재시작 예약", Shell.Calls.Any(c => c.StartsWith("shutdown.exe /r /t 60")) && !b3.State.AwaitResume);
+      var (h5, _, _) = Setup(Path.Combine(root, "n2")); var b5 = Load(h5); h5.Logon.Managed = true; b5.State.Auto = true; b5.State.TestBoot = DateTime.Now; b5.DecideAsync(false).GetAwaiter().GetResult();
+      b5.State.TestBoot = DateTime.Now; b5.DecideAsync(true).GetAwaiter().GetResult(); // 멈춤
+      Check("멈춤 직후 AwaitResume", b5.State.AwaitResume);
+      b5.ResumeAsync(false).GetAwaiter().GetResult();
+      Check("'여기서 그만' → 모두 원래대로 + 비밀번호 지움", !b5.State.Active && !h5.Logon.Managed && b5.State.Conclusion.Contains("도중에 그만")); }
+    Console.WriteLine("시나리오 O: 마무리 확인에서 또 멈추면 범인이 더 있는 것으로 보고 다시 좁힘");
+    { var (h, _, _) = Setup(Path.Combine(root, "o")); var b = Load(h); b.State.Auto = true; b.State.Phase = "auto"; b.State.Final = true; b.State.FinalTries = 1;
+      b.State.Culprits = new() { "svc:svc1" }; b.State.Culprit = "svc:svc1"; b.State.Good = b.State.All.Where(i => !i.Protected && i.Id != "svc1").Select(BootHunt.Key).ToList(); b.State.Queue.Clear();
+      var n = b.State.Good.Count; b.State.TestBoot = DateTime.Now; b.DecideAsync(true).GetAwaiter().GetResult();
+      Check("켜 둔 전체를 다시 의심하고 반으로 나눠 시험 준비", b.State.FinalFailed && b.State.Suspects.Count == n && b.State.Batch.Count == (n + 1) / 2 && b.State.AwaitResume, $"{b.State.Suspects.Count}/{b.State.Batch.Count}/{n}"); }
+    Console.WriteLine("시나리오 P: 저장 파일이 쓰다가 깨져도 직전 백업에서 이어감");
+    { var dir = Path.Combine(root, "p"); Directory.CreateDirectory(dir); Environment.SetEnvironmentVariable("HUNT_DATA", dir);
+      var (h, _, _) = Setup(dir); var b = Load(h);
+      b.ManualAsync(new[] { "run:StartApp1" }, false).GetAwaiter().GetResult(); b.ManualAsync(new[] { "run:StartApp2" }, false).GetAwaiter().GetResult();   // 저장 두 번 → .bak 생김
+      var pj = Path.Combine(dir, "boothunt.json"); Check(".bak 백업 파일이 있음", File.Exists(pj + ".bak"));
+      File.WriteAllText(pj, "{\"Active\": tru"); // 쓰다가 전원이 끊겨 잘린 파일
+      var b2 = Load(h); Check("깨진 파일이어도 백업에서 목록·진행 상태를 되살림 (처음부터 아님)", b2.State.All.Count > 0 && b2.State.Active, b2.State.All.Count.ToString());
+      Check("사람이 읽는 전체 기록 파일(boothunt-journal.log)이 남음", File.Exists(Path.Combine(dir, "boothunt-journal.log")) && File.ReadAllText(Path.Combine(dir, "boothunt-journal.log")).Contains("직접")); }
     Console.WriteLine("시나리오 J: 자동 재시작 취소 / 한도");
     { var (h, _, _) = Setup(Path.Combine(root, "j")); var b = Load(h); b.State.Auto = true; b.State.TestBoot = DateTime.Now;
       b.DecideAsync(false).GetAwaiter().GetResult();

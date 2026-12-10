@@ -70,6 +70,21 @@ public class DarkDialog : Form
         return d.ShowDialog(owner) == DialogResult.Yes;
     }
 
+    /// <summary>비밀번호 입력 (글자는 ●로 가림, 앞뒤 공백도 비밀번호의 일부라 자르지 않음). 취소하면 null</summary>
+    public static string AskPassword(IWin32Window owner, string title, string label)
+    {
+        using var d = new DarkDialog(title, 540);
+        d.Body.Add(Theme.Lbl(label));
+        var tb = d.Body.Add(Theme.Input(""));
+        tb.UseSystemPasswordChar = true; tb.Height = Theme.S(28);
+        d.AddButton("취소", DialogResult.Cancel);
+        d.AddButton("확인", DialogResult.OK, true);
+        d.AcceptButton = (IButtonControl)d.Buttons.Controls[1];
+        var pw = d.ShowDialog(owner) == DialogResult.OK ? tb.Text : null;
+        tb.Text = ""; // 화면 칸의 글자는 바로 지움
+        return pw;
+    }
+
     public static string Ask(IWin32Window owner, string title, string label, string value = "")
     {
         using var d = new DarkDialog(title, 460);

@@ -36,6 +36,12 @@ public sealed class TrayApp : ApplicationContext
             if (t.Length > 63) t = t[..63];
             if (_tray.Text != t) _tray.Text = t;
         };
+        H.Hunt.ResumeAsked += () =>
+        {
+            // 멈춘 뒤 강제 재시작으로 켜짐: 기록을 보여 주고 이어서 진행할지 물음 (정할 때까지 재시작 안 함)
+            bool go = DarkDialog.Confirm(null, "멈춤 범인 찾기 - 이어서 진행할까요?", H.Hunt.ResumeText, "이어서 진행", "나중에 정하기");
+            if (go) _ = H.Hunt.ResumeAsync(true);
+        };
         H.LifecycleRequested += OnLifecycle;
         H.NavigateRequested += id => ShowMain(id);
         H.AdGuard.AskUser += w =>

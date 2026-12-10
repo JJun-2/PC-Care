@@ -22,6 +22,7 @@ public sealed class AppHost
     public DiagnosticService Diag { get; }
     public StartupService Startup { get; } = new();
     public AutoStartService AutoStart { get; } = new();
+    public AutoLogonService Logon { get; } = new();
     public BackupService Backup { get; }
     public GameService Game { get; }
     public WorkModeService Work { get; }
@@ -139,6 +140,7 @@ public sealed class AppHost
         {
             Monitor.Sample();
             Freeze.Beat(); // 멈춤 기록 (30초마다)
+            Hunt.Beat();   // 범인 찾기 진행 기록 (살아 있음 표시)
             // 화면이 안 보이면 5초마다 (자동 정리용 측정만), 보이면 2초마다
             bool vis = UiVisible?.Invoke() ?? true;
             int want = (vis && !(Game.Boosted && !(LiveUi?.Invoke() ?? false))) || RunningWork.Count > 0 ? 2000 : 5000; // 게임 중 보이는(다른 모니터) 화면이 없으면 5초

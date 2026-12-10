@@ -44,6 +44,14 @@ public sealed class HuntState
     public int Rounds { get; set; }                      // 자동 재시작 횟수
     public DateTime? RebootAt { get; set; }              // 예약된 자동 재시작 시각
     public DateTime? PassDue { get; set; }               // 이번 시험이 통과되는 시각
+    public bool Final { get; set; }                      // 마무리 확인 중 (범인만 빼고 모두 켠 상태)
+    public int FinalTries { get; set; }
+    public bool FinalFailed { get; set; }
+    public bool AwaitResume { get; set; }                // 멈춤 뒤 강제 재시작: 사용자가 '이어서 진행'을 누를 때까지 기다림
+    public string FreezeNote { get; set; } = "";         // 멈춘 시각·켜 둔 것 (사용자에게 보여 줌)
+    public DateTime? LastAlive { get; set; }             // PC Care 가 마지막으로 살아 있다고 적은 시각 (30초마다) → 멈춘 시각 추정
+    public bool LogonManaged { get; set; }               // PC Care 가 임시 자동 로그인을 켜 둠 (비밀번호는 여기 없음)
+    public bool LockAfterLogon { get; set; } = true;     // 자동 로그인 뒤 화면 잠금
 }
 
 /// <summary>
@@ -66,12 +74,57 @@ public sealed class BootHunt
     public BootHunt(AppHost h)
     {
         H = h;
-        try { if (File.Exists(PathOf)) State = JsonSerializer.Deserialize<HuntState>(File.ReadAllText(PathOf)) ?? new(); } catch { State = new(); }
+        State = LoadFile(PathOf) ?? LoadFile(PathOf + ".bak") ?? new(); // 쓰다가 전원이 끊겨 파일이 깨졌으면 직전 백업에서 이어감
         Enrich(State.All); // 예전 버전(v1.26.7)이 모은 목록은 '하는 일'·'멈춤 의심'이 비어 있음 → 채움
     }
 
-    void Save() { try { File.WriteAllText(PathOf, JsonSerializer.Serialize(State, new JsonSerializerOptions { WriteIndented = true })); } catch { } Changed?.Invoke(); }
-    void Note(string s) { State.Log.Add($"{DateTime.Now:M'/'d HH:mm} {s}"); if (State.Log.Count > 200) State.Log.RemoveAt(0); Log.Act("멈춤 범인 찾기: " + s); }
+    static string JournalPath => Path.Combine(AppInfo.DataDir, "boothunt-journal.log");
+    static HuntState LoadFile(string path)
+    {
+        try { if (File.Exists(path)) { var st = JsonSerializer.Deserialize<HuntState>(File.ReadAllText(path)); if (st != null) return st; } } catch { }
+        return null;
+    }
+
+    /// <summary>
+    /// 멈춤으로 강제 재시작하면 PC Care 가 쓰던 중이었을 수 있어서, 파일을 '임시 파일에 다 쓰고 디스크에 밀어 넣은 뒤 바꿔치기'로 저장하고
+    /// 바꾸기 직전 파일은 .bak 로 남김 (둘 다 깨질 일이 없게). 처음부터 다시 하는 일이 없도록.
+    /// </summary>
+    void WriteState()
+    {
+        try
+        {
+            var tmp = PathOf + ".tmp";
+            using (var fs = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None))
+            {
+                var bytes = JsonSerializer.SerializeToUtf8Bytes(State, new JsonSerializerOptions { WriteIndented = true });
+                fs.Write(bytes, 0, bytes.Length); fs.Flush(true); // true = 디스크까지
+            }
+            if (File.Exists(PathOf)) File.Replace(tmp, PathOf, PathOf + ".bak"); else File.Move(tmp, PathOf);
+        }
+        catch { }
+    }
+    void Save() { WriteState(); Changed?.Invoke(); }
+    void Note(string s)
+    {
+        var line = $"{DateTime.Now:M'/'d HH:mm} {s}";
+        State.Log.Add(line); if (State.Log.Count > 200) State.Log.RemoveAt(0); Log.Act("멈춤 범인 찾기: " + s);
+        try // 사람이 읽는 전체 기록 (멈춰서 화면이 안 보였던 때를 나중에 확인). 400KB 넘으면 앞부분을 버림
+        {
+            var jp = JournalPath; if (File.Exists(jp) && new FileInfo(jp).Length > 400_000) File.WriteAllLines(jp, File.ReadAllLines(jp).Skip(1500));
+            File.AppendAllText(jp, line + Environment.NewLine);
+        }
+        catch { }
+    }
+
+    bool _ready;
+    /// <summary>30초마다 '살아 있음' 기록. 멈춘 뒤 다시 켜면 이 시각으로 언제쯤 멈췄는지 알 수 있음 (화면 갱신 없이 조용히 저장)</summary>
+    public void Beat()
+    {
+        if (!_ready || !State.Active || State.TestBoot == null || State.Passed || State.AwaitResume) return;
+        if (State.LastAlive is DateTime l && (DateTime.Now - l).TotalSeconds < 30) return;
+        State.LastAlive = DateTime.Now; WriteState();
+    }
+    public event Action ResumeAsked;
 
     public static DateTime BootTime => DateTime.Now - TimeSpan.FromMilliseconds(Environment.TickCount64);
     public static string Key(HuntItem i) => i.Kind + ":" + i.Id;
@@ -140,6 +193,7 @@ public sealed class BootHunt
             // 예전엔 여기서 거절해서 '체크한 것 켜기'가 아무것도 안 했음 → 자동을 멈추고 직접 고른 모드로 바꿈 (지금 꺼진 것은 꺼진 채로)
             var offNow = State.All.Where(i => !i.Protected && !Enabled(Key(i))).Select(Key).ToList();
             State.Phase = "manual"; State.ManualOff = offNow; State.TestBoot = null; State.Passed = false;
+            State.Auto = false; State.AwaitResume = false; WipeLogon("직접 고르기로 바꿈");
             _passTimer?.Stop();
             switched = "자동 범인 찾기를 멈추고 직접 고르기로 바꿨습니다. ";
             Note("자동 범인 찾기 → 직접 고르기로 바꿈 (꺼 둔 것 " + offNow.Count + "개는 그대로)");
@@ -168,16 +222,31 @@ public sealed class BootHunt
     // ------------------------------------------------------------ 시작·끝
 
     /// <summary>후보를 모으고 모두 끔. 복원 지점을 먼저 만듦</summary>
-    public async Task<string> StartAsync(Action<string> log, bool auto = false, int passMin = 15)
+    public async Task<string> StartAsync(Action<string> log, bool auto = false, int passMin = 15, string password = null)
     {
         if (!SysInfo.IsAdmin) return "관리자 권한이 필요합니다. PC Care 를 관리자 모드로 다시 시작한 뒤 눌러 주세요.";
         if (State.Active) return "이미 범인 찾기 중입니다.";
+        if (auto)
+        {
+            // 다 끈 뒤에 알게 되면 늦으니, 로그인이 이어지는지 먼저 확인 (비밀번호는 어디에도 기록하지 않음)
+            var blocker = H.Logon.Blocker(); if (blocker != null) return blocker;
+            if (!H.Logon.AlreadyOn) { var v = H.Logon.Verify(password); if (!v.ok) return v.msg; }
+        }
         log?.Invoke("복원 지점 만드는 중…");
         await Shell.PowerShell("Checkpoint-Computer -Description 'PC Care 멈춤 범인 찾기 전' -RestorePointType MODIFY_SETTINGS -ErrorAction SilentlyContinue", 120000);
         log?.Invoke("켜지는 프로그램(서비스·시작 프로그램·예약 작업) 모으는 중…");
         var items = await CollectAsync();
         if (items.Count == 0) return "끌 수 있는 타사 프로그램을 찾지 못했습니다.";
-        State = new HuntState { Active = true, Phase = "clean", All = items, Started = DateTime.Now, Auto = auto, PassMin = passMin }; // 의심 높은 것부터 정렬돼 있음 → 반으로 나눌 때 높은 것끼리 먼저
+        State = new HuntState { Active = true, Phase = "clean", All = items, Started = DateTime.Now, Auto = auto, PassMin = passMin };
+        if (auto && !H.Logon.AlreadyOn)
+        {
+            var en = H.Logon.Enable(password, MaxRounds + 5);
+            password = null;
+            if (!en.ok) { State = new(); return en.msg; }
+            State.LogonManaged = true;
+            Note("임시 자동 로그인을 켰습니다 (비밀번호는 Windows 보안 저장소에만 두고, 끝나면 지웁니다)");
+        }
+        password = null; // 의심 높은 것부터 정렬돼 있음 → 반으로 나눌 때 높은 것끼리 먼저
         Note($"시작: 후보 {items.Count}개 (서비스 {items.Count(i => i.Kind == "svc")} · 시작 프로그램 {items.Count(i => i.Kind == "run")} · 예약 작업 {items.Count(i => i.Kind == "task")} · PC Care 자동 기능) 모두 끔");
         var failed = await ApplyAsync(log);
         if (failed.Count > 0) Note($"끄지 못한 것 {failed.Count}개 (보안 프로그램이 스스로 막음): {string.Join(", ", failed.Take(5))} — 이것들은 켜진 채로 시험됩니다");
@@ -205,11 +274,42 @@ public sealed class BootHunt
         State.Auto = false; State.Queue.Clear(); State.PassDue = null;
         State.Phase = "restore";
         foreach (var i in State.All) await SetAsync(i, !keepOff.Contains(Key(i)));
-        State.Active = false;
+        State.Active = false; State.AwaitResume = false; State.FreezeNote = "";
+        WipeLogon("범인 찾기 끝");
         var names = string.Join(", ", keepOff.Select(NameOf));
         Note(keepOff.Count > 0 ? $"끝: 범인 '{names}' 만 꺼 두고 나머지는 원래대로" : "끝: 모두 원래대로 되돌림");
         Save();
         return keepOff.Count > 0 ? $"'{names}' 만 꺼 두고 나머지는 모두 원래대로 켰습니다." : "모두 원래대로 되돌렸습니다. 다음 부팅부터 적용됩니다.";
+    }
+
+    /// <summary>임시 자동 로그인 지우기 (여러 번 불러도 안전). 못 지우면 다음 PC Care 시작 때 다시 지움</summary>
+    void WipeLogon(string why)
+    {
+        try
+        {
+            if (!H.Logon.Managed) { State.LogonManaged = false; return; }
+            bool ok = H.Logon.Clear();
+            State.LogonManaged = !ok;
+            Note(ok ? $"임시 자동 로그인과 비밀번호 기록을 지웠습니다 ({why})" : "임시 자동 로그인을 지우지 못했습니다 → 다음에 PC Care 가 켜질 때 다시 지웁니다");
+        }
+        catch (Exception ex) { Log.Warn("자동 로그인 지우기: " + ex.GetType().Name); }
+    }
+
+    /// <summary>멈춘 뒤 강제 재시작해서 켜진 지금, 사용자가 정함: 이어서 진행 / 여기서 그만</summary>
+    public async Task<string> ResumeAsync(bool go)
+    {
+        if (!State.Active || !State.AwaitResume) return "이어서 진행할 멈춤 기록이 없습니다.";
+        State.AwaitResume = false; State.FreezeNote = "";
+        if (go)
+        {
+            State.Auto = true; Save();
+            await RebootSoonAsync(60, "멈춤을 기록했습니다. 이어서 다음 후보를 시험합니다");
+            return "이어서 진행합니다. 60초 뒤 자동으로 다시 시작합니다 (저장하지 않은 작업을 저장하세요). 취소하려면 '자동 재시작 취소'.";
+        }
+        State.Conclusion = State.Culprits.Count > 0 ? $"도중에 그만두었습니다. 지금까지 찾은 범인: {string.Join(", ", State.Culprits.Select(NameOf))} (이것만 꺼 두고 나머지는 원래대로 켰습니다)." : "도중에 그만두었습니다. 범인은 아직 정하지 못했고 모두 원래대로 켰습니다.";
+        var msg = await StopAsync(State.Culprits.Count > 0);
+        State.Phase = "done"; Save();
+        return msg;
     }
 
     /// <summary>PC Care 가 Windows 시작 때 관리자 권한으로 저절로 켜져야 재시작 뒤에도 이어서 시험함</summary>
@@ -230,7 +330,7 @@ public sealed class BootHunt
     {
         if (State.Rounds >= MaxRounds)
         {
-            State.Auto = false; Note($"자동 재시작 {MaxRounds}번에 이르러 멈춤 (안전 한도). 이어서 하려면 직접 다시 시작하세요"); Save();
+            State.Auto = false; Note($"자동 재시작 {MaxRounds}번에 이르러 멈춤 (안전 한도). 이어서 하려면 직접 다시 시작하세요"); WipeLogon("안전 한도"); Save();
             H.Notify("멈춤 범인 찾기", $"자동 재시작을 {MaxRounds}번 했습니다. 안전을 위해 여기서 멈춥니다. 직접 다시 시작하면 이어서 진행합니다.", true, "repair", true);
             return;
         }
@@ -248,6 +348,7 @@ public sealed class BootHunt
         if (State.RebootAt != null) await Shell.Run("shutdown.exe", "/a");
         State.RebootAt = null; State.Auto = false; if (State.Rounds > 0) State.Rounds--;
         Note("자동 재시작을 취소함 → 직접 다시 시작하면 이어서 진행");
+        WipeLogon("자동 재시작 취소");
         Save();
         return "자동 재시작을 취소했습니다. 지금까지의 시험 상태는 그대로이고, 직접 PC 를 다시 시작하면 이어서 진행합니다. (끝내려면 '그만두고 모두 원래대로')";
     }
@@ -259,7 +360,18 @@ public sealed class BootHunt
     /// <summary>PC Care 가 켜질 때 (UI 스레드). 지난 시험 부팅이 멈췄는지 보고 다음 단계를 정함</summary>
     public async Task OnStartupAsync()
     {
-        if (!State.Active || State.Phase == "manual") return; // 직접 고른 모드는 자동 판단 안 함
+        try
+        {
+            // 자동 로그인 안전장치: 자동 모드가 아니거나 24시간이 지났으면 비밀번호 기록을 지움
+            if (H.Logon.Managed && (!State.Active || !State.Auto && !State.AwaitResume || H.Logon.AgeHours > 24))
+            {
+                if (State.Active && State.Auto) { State.Auto = false; Note("임시 자동 로그인이 24시간을 넘겨 자동 재시작을 멈춤"); }
+                WipeLogon("자동 모드가 아님 또는 24시간 경과"); Save();
+            }
+        }
+        catch { }
+        if (!State.Active || State.Phase == "manual") { _ready = true; return; } // 직접 고른 모드는 자동 판단 안 함
+        if (State.AwaitResume) { _ready = true; AskResume(); return; }             // 아직 사용자 결정 전: 시험하지 않고 다시 물음
         try
         {
             var boot = BootTime;
@@ -275,16 +387,21 @@ public sealed class BootHunt
                 bool crashed = !State.Passed && await CrashedBetweenAsync(State.TestBoot.Value, boot);
                 if (crashed)
                 {
+                    var upMin = State.LastAlive is DateTime la ? (int)Math.Max(0, (la - State.TestBoot.Value).TotalMinutes) : -1;
+                    State.FreezeNote = (State.LastAlive is DateTime la2 ? $"{la2:M'/'d HH:mm} 쯤 멈춘 것으로 보입니다 (켠 지 약 {upMin}분 뒤)" : "멈춘 시각은 알 수 없습니다") + $". 그때 켜 둔 시험 묶음: {string.Join(", ", State.Batch.Take(6).Select(NameOf))}{(State.Batch.Count > 6 ? " …" : "")}";
+                    Note("멈춤 기록: " + State.FreezeNote);
                     await DecideAsync(froze: true); // 다음 설정을 적용하고, 이번 부팅은 의심 서비스를 멈춘 채로 씀 (다음 부팅이 새 시험)
                     return;
                 }
                 if (!State.Passed) Note("지난 부팅은 15분 전에 정상 종료돼서 판단하지 못함 → 같은 상태로 한 번 더 시험");
                 State.TestBoot = boot; State.Passed = false; Save();
             }
-            else if (State.Passed) return; // 이번 부팅은 이미 통과
+            else if (State.Passed) { _ready = true; return; } // 이번 부팅은 이미 통과
+            if (State.Auto && State.LogonManaged && State.LockAfterLogon) H.Logon.LockAfter(25); // 자리를 비운 사이 남이 못 쓰게 (시험은 그대로 돌아감)
             StartPassTimer();
         }
         catch (Exception ex) { Log.Warn("범인 찾기: " + ex.Message); }
+        finally { _ready = true; }
     }
 
     void StartPassTimer()
@@ -381,7 +498,18 @@ public sealed class BootHunt
     async Task AutoStepAsync(bool froze, bool first)
     {
         var S = State;
-        if (!first)
+        bool skipUpdate = false;
+        if (!first && S.Final)
+        {
+            // 마무리 확인 결과: 범인만 빼고 모두 켠 상태
+            S.Final = false;
+            if (!froze) { await FinishAutoAsync(); return; }
+            S.FinalFailed = true;
+            Note("마무리 확인에서 또 멈춤 → 범인이 더 있음 (놓쳤거나 겹쳐야 멈춤). 켜 둔 것 안에서 다시 좁힘");
+            S.Suspects = S.Good.ToList(); S.Good.Clear(); S.Batch = new();
+            skipUpdate = true;
+        }
+        if (!first && !skipUpdate)
         {
             bool narrowing = S.Suspects.Count > 0;
             if (froze)
@@ -411,6 +539,12 @@ public sealed class BootHunt
         // 다음에 켤 것
         if (S.Suspects.Count > 1) S.Batch = S.Suspects.Take((S.Suspects.Count + 1) / 2).ToList();
         else if (S.Queue.Count > 0) { int n = Math.Min(Math.Max(S.Size, 1), S.Queue.Count); S.Batch = S.Queue.Take(n).ToList(); S.Queue.RemoveRange(0, n); }
+        else if (S.Culprits.Count > 0 && S.FinalTries < 2)
+        {
+            // 마무리 확인: 범인만 빼고 나머지를 모두 켜서 한 번 더 (범인이 더 있었거나, 겹쳐야 멈추는 경우를 잡음). 멈추지 않으면 강제 재시작이 필요 없음
+            S.Final = true; S.FinalTries++; S.FinalFailed = false; S.Batch = new();
+            Note($"마무리 확인: 범인 {S.Culprits.Count}개만 빼고 나머지 {S.Good.Count}개를 모두 켜서 {PassMinutes}분 시험");
+        }
         else { await FinishAutoAsync(); return; }
 
         await ApplyAsync(null);
@@ -418,9 +552,23 @@ public sealed class BootHunt
         S.TestBoot = null; S.Passed = false; S.PassDue = null;
         Note($"다음 시험: {S.Batch.Count}개 켬 ({string.Join(", ", S.Batch.Take(4).Select(NameOf))}{(S.Batch.Count > 4 ? " …" : "")}) · 괜찮은 것 {S.Good.Count} · 남은 후보 {S.Queue.Count + S.Suspects.Count}");
         Save();
+        if (froze && S.Auto)
+        {
+            // 멈춘 뒤에는 사용자가 자리에 와 있다: 기록해 두고 '이어서 진행할까요?' 먼저 물음 (자동으로 재시작하지 않음)
+            S.AwaitResume = true; Save();
+            H.Notify("멈춤을 기록했습니다", "멈춤이 기록됐습니다. 눌러서 이어서 진행할지 정하세요. 정할 때까지 PC 를 다시 시작하지 않습니다.", true, "repair", true);
+            AskResume();
+            return;
+        }
         if (S.Auto) await RebootSoonAsync(froze ? 60 : 120, froze ? "멈춘 뒤 다음 후보를 시험합니다" : $"{PassMinutes}분 동안 멈추지 않았습니다. 다음 후보 {S.Batch.Count}개를 켜서 시험합니다");
         else H.Notify("멈춤 범인 찾기", $"다음에 PC 를 켤 때 후보 {S.Batch.Count}개를 켜서 시험합니다 (남은 후보 {S.Queue.Count + S.Suspects.Count}개).", false, "repair");
     }
+
+    void AskResume() { try { H.Ui?.Post(_ => ResumeAsked?.Invoke(), null); } catch { } }
+
+    /// <summary>화면에 보일 멈춤 기록 (이어서 진행 물음용)</summary>
+    public string ResumeText =>
+        $"{State.FreezeNote}\n\n지금까지: 괜찮은 것 {State.Good.Count}개 · 범인 {State.Culprits.Count}개{(State.Culprits.Count > 0 ? " (" + string.Join(", ", State.Culprits.Select(NameOf).Take(3)) + ")" : "")} · 남은 후보 {State.Queue.Count + State.Suspects.Count}개. 진행 기록은 저장돼 있어 처음부터 다시 하지 않습니다.\n이어서 진행하면 60초 뒤 자동으로 다시 시작합니다.";
 
     async Task FinishAutoAsync()
     {
@@ -432,6 +580,8 @@ public sealed class BootHunt
                 : $"범인을 찾았습니다: {names}. 이것만 꺼 두고 나머지는 원래대로 켰습니다. 이 프로그램을 업데이트하거나 지우세요 ({S.Rounds}번 다시 시작하며 확인).";
         else
             S.Conclusion = $"모두 다시 켠 뒤에도 {PassMinutes}분씩 버텼습니다 (멈춤이 다시 나오지 않음). 모두 원래대로 되돌렸습니다. 또 멈추면 기록과 함께 다시 시작하세요.";
+        if (S.Culprits.Count > 0 && S.FinalFailed) S.Conclusion += " 단, 마무리 확인이 끝까지 깔끔히 통과하지는 못했습니다. 그래도 멈추면 다시 시작하세요.";
+        else if (S.Culprits.Count > 0) S.Conclusion += " (범인만 빼고 모두 켠 마무리 확인도 통과했습니다.)";
         Note(S.Culprits.Count > 0 ? "자동 범인 찾기 끝: " + names : "자동 범인 찾기 끝: 범인 없음");
         await StopAsync(keepCulpritOff: S.Culprits.Count > 0);
         S.Phase = "done"; Save();
@@ -540,13 +690,14 @@ public sealed class BootHunt
         if (!s.Active) return s.Conclusion.Length > 0 ? s.Conclusion : s.All.Count > 0 ? $"후보 {s.All.Count}개 (의심 높음 {s.All.Count(i => i.Risk == 2)}개). 자동으로 찾거나, 아래에서 골라 직접 꺼 보세요." : "진행 중이 아닙니다. '목록 불러오기'를 누르면 켜지는 프로그램을 보여 줍니다.";
         if (s.Phase == "manual") return $"직접 고른 모드: {s.ManualOff.Count}개를 꺼 둠. 다시 켠 뒤 멈추는지 보세요. 멈추지 않으면 범인은 꺼 둔 것 중에 있습니다.";
         if (s.Phase == "clean") return $"1단계: 후보 {s.All.Count}개를 모두 끈 상태로 시험 중 — " + (s.TestBoot == null ? "PC 를 다시 시작하세요." : s.Passed ? "통과" : $"켠 뒤 {PassMinutes}분 동안 멈추지 않으면 다음 단계로 넘어갑니다.");
+        if (s.Phase == "auto" && s.AwaitResume) return "멈춤을 기록했습니다 — '이어서 진행'을 누르면 계속합니다. " + s.FreezeNote;
         if (s.Phase == "auto")
         {
             string stage = s.RebootAt is DateTime r ? (r > DateTime.Now ? $"{(int)Math.Ceiling((r - DateTime.Now).TotalSeconds)}초 뒤 자동 재시작" : "곧 다시 시작합니다")
                 : s.TestBoot == null ? (s.Auto ? "곧 자동으로 다시 시작합니다." : "PC 를 다시 시작하세요.")
                 : s.Passed ? "통과"
                 : s.PassDue is DateTime d ? $"시험 중 — 멈추지 않고 {Math.Max(0, (int)Math.Ceiling((d - DateTime.Now).TotalMinutes))}분 더 지나면 통과" : "시험 중";
-            return $"자동 시험 {s.Rounds}번째{(s.Auto ? "" : " (자동 재시작 꺼짐)")}: 괜찮은 것 {s.Good.Count} · 이번 시험 {s.Batch.Count} · 남은 후보 {s.Queue.Count + s.Suspects.Count}" + (s.Culprits.Count > 0 ? $" · 범인 후보 {s.Culprits.Count}" : "") + " — " + stage;
+            return $"자동 시험 {s.Rounds}번째{(s.Final ? " · 마무리 확인" : "")}{(s.Auto ? "" : " (자동 재시작 꺼짐)")}: 괜찮은 것 {s.Good.Count} · 이번 시험 {s.Batch.Count} · 남은 후보 {s.Queue.Count + s.Suspects.Count}" + (s.Culprits.Count > 0 ? $" · 범인 후보 {s.Culprits.Count}" : "") + " — " + stage;
         }
         return $"좁히는 중: 남은 후보 {s.Suspects.Count}개 · 괜찮은 것 {s.Good.Count}개 · 이번 시험 {s.Batch.Count}개 — " +
                (s.TestBoot == null ? "다음에 PC 를 켤 때 시험합니다." : $"켠 뒤 {PassMinutes}분 동안 멈추지 않으면 통과");

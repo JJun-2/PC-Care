@@ -101,12 +101,21 @@ public sealed class RepairPage : Page
             Theme.Btn("완전 자동 범인 찾기 (재시작까지 자동)", async (_, _) =>
             {
                 int min = new[] { 5, 10, 15, 30 }[Math.Max(0, passBox.SelectedIndex)];
-                if (!DarkDialog.Confirm(Owner, "완전 자동 범인 찾기", $"복원 지점을 만든 뒤 목록의 프로그램을 모두 끄고 90초 뒤 PC 를 저절로 다시 시작합니다. 그 뒤로는 PC 가 {min}분 동안 멈추지 않을 때마다 의심 낮은 것부터 몇 개씩 켜고, 또 저절로 다시 시작하며 범인을 찾습니다.\n\n• 다시 시작은 2분 전에 알리고, 저장하지 않은 작업을 강제로 닫지는 않습니다. 취소하려면 '자동 재시작 취소'.\n• 멈추면 전원 버튼으로 강제로 다시 켜세요. 그다음은 PC Care 가 이어서 합니다.\n• Windows 로그인 화면에서는 직접 로그인해야 이어집니다 (자동 로그인이면 필요 없음).\n• 'Windows 시작할 때 관리자 권한으로 자동 실행'이 켜집니다. 백신·회사 보안 프로그램도 잠시 꺼질 수 있습니다 (회사 규정이 있으면 전산 담당자와 상의하세요). 시작할까요?")) return;
+                if (!DarkDialog.Confirm(Owner, "완전 자동 범인 찾기", $"복원 지점을 만든 뒤 목록의 프로그램을 모두 끄고 90초 뒤 PC 를 저절로 다시 시작합니다. 그 뒤로는 PC 가 {min}분 동안 멈추지 않을 때마다 의심 낮은 것부터 몇 개씩 켜고, 또 저절로 다시 시작하며 범인을 찾습니다. 범인이 여러 개일 수 있어 끝까지 시험하고, 마지막에 범인만 뺀 상태로 한 번 더 확인합니다.\n\n• 다시 시작하고 로그인까지 알아서 하려고 다음 창에서 Windows 로그인 비밀번호를 한 번 받습니다. 비밀번호는 Windows 보안 저장소에만 임시로 두고(PC Care 파일·기록·로그에는 쓰지 않음), 범인을 찾거나 그만두거나 취소하면 바로 지웁니다. 어떤 경우에도 24시간 뒤에는 지웁니다. 로그인한 뒤에는 화면을 잠가 둡니다.\n• 멈추면 전원 버튼으로 강제로 다시 켜세요. PC Care 가 멈춘 시각과 진행 상황을 기록해 두었다가, 다시 켜지면 '이어서 진행할까요?'라고 묻습니다 (처음부터 다시 하지 않습니다).\n• 다시 시작은 2분 전에 알리고 저장하지 않은 작업을 강제로 닫지는 않습니다. 취소하려면 '자동 재시작 취소'.\n• 'Windows 시작할 때 관리자 권한으로 자동 실행'이 켜집니다. 백신·회사 보안 프로그램도 잠시 꺼질 수 있습니다. 계속할까요?")) return;
+                string pw = null;
+                if (!H.Logon.AlreadyOn)
+                {
+                    pw = DarkDialog.AskPassword(Owner, "Windows 로그인 비밀번호", "이 PC 의 Windows 로그인 비밀번호를 입력하세요. 재시작 뒤 자동 로그인에만 쓰고, 끝나면 지웁니다.\n(PIN 이 아니라 비밀번호입니다. 입력한 글자는 PC Care 의 어떤 파일에도 저장하지 않습니다.)");
+                    if (pw == null) { huntRes.Text = "비밀번호를 입력하지 않아 시작하지 않았습니다."; Relayout(); return; }
+                }
                 huntRes.Text = "준비 중…"; Relayout();
-                huntRes.Text = await H.Hunt.StartAsync(m => BeginInvoke(new Action(() => { huntRes.Text = m; Relayout(); })), true, min);
+                huntRes.Text = await H.Hunt.StartAsync(m => BeginInvoke(new Action(() => { huntRes.Text = m; Relayout(); })), true, min, pw);
+                pw = null;
                 ShowHunt();
             }, true, "\uE768"),
-            Theme.Btn("자동 재시작 취소", async (_, _) => { huntRes.Text = await H.Hunt.CancelRebootAsync(); ShowHunt(); }, false, "\uE711")));
+            Theme.Btn("자동 재시작 취소", async (_, _) => { huntRes.Text = await H.Hunt.CancelRebootAsync(); ShowHunt(); }, false, "\uE711"),
+            Theme.Btn("멈춘 뒤 이어서 진행", async (_, _) => { huntRes.Text = await H.Hunt.ResumeAsync(true); ShowHunt(); }, false, "\uE768"),
+            Theme.Btn("여기서 그만 (모두 원래대로)", async (_, _) => { huntRes.Text = await H.Hunt.ResumeAsync(false); ShowHunt(); }, false, "\uE7A7")));
         hunt.Add(Theme.Row(
             Theme.Btn("반자동 시작 (재시작은 내가)", async (_, _) =>
             {
