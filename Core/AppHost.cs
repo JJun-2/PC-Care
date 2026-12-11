@@ -18,6 +18,7 @@ public sealed class AppHost
     public SysMonitor Monitor { get; } = new();
     public MemoryService Memory { get; }
     public DiskService Disk { get; }
+    public SpaceDoctor Space { get; } = new();
     public TweakService Tweaks { get; }
     public DiagnosticService Diag { get; }
     public StartupService Startup { get; } = new();

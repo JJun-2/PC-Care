@@ -1,7 +1,10 @@
 // 가짜 Windows 환경: BootHunt.cs 실제 코드를 그대로 붙여서 돌려 보기 위한 최소 대역
 namespace System.Windows.Forms { public class Timer : IDisposable { public int Interval; public event EventHandler Tick; public void Start(){} public void Stop(){} public void Dispose(){} } }
 namespace PcCare.Core {
-  public static class SysInfo { public static bool IsAdmin = true; }
+  public static class SysInfo { public static bool IsAdmin = true; public static string SystemDrive = "/";
+    public static string Gb(double b) => b >= 1099511627776d ? (b / 1099511627776d).ToString("0.0") + " TB" : (b / 1073741824d).ToString("0.0") + " GB";
+    public static string Size(double b) => b < 1024 ? $"{b:0} B" : b < 1048576 ? $"{b / 1024:0} KB" : b < 1073741824d ? $"{b / 1048576:0.0} MB" : Gb(b); }
+  public static class Native { public static bool SendToRecycleBin(string p) => true; }
   public static class AppInfo { public static string DataDir => Environment.GetEnvironmentVariable("HUNT_DATA"); }
   public static class Log { public static void Act(string s){} public static void Warn(string s){} public static void Error(string s, Exception e = null){} }
   public sealed class AppSettings { public bool AutoStart, AutoStartElevated; }
@@ -27,6 +30,7 @@ namespace PcCare.Services {
     public bool SetEnabled(StartupEntry e, bool on) { if (on && FailEnable.Contains(e.Name)) return false; e.Enabled = on; return true; } }
   public static class Shell {
     public static List<string> Calls = new(); public static HashSet<string> FailArgs = new();
+    public static string CaptureResult = ""; public static Task<string> Capture(string f, string a, int t = 30000) { Calls.Add(f + " " + a); return Task.FromResult(CaptureResult); }
     public static Task<int> Run(string f, string a, Action<string> o = null, int t = 0) { Calls.Add(f + " " + a); return Task.FromResult(FailArgs.Any(x => a.Contains(x)) ? 1 : 0); }
     public static string PsResult = ""; public static Task<string> PowerShell(string s, int t = 60000, Action<string> o = null) => Task.FromResult(PsResult); }
 }

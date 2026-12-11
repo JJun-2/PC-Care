@@ -190,6 +190,54 @@ static class T {
       File.WriteAllText(pj, "{\"Active\": tru"); // 쓰다가 전원이 끊겨 잘린 파일
       var b2 = Load(h); Check("깨진 파일이어도 백업에서 목록·진행 상태를 되살림 (처음부터 아님)", b2.State.All.Count > 0 && b2.State.Active, b2.State.All.Count.ToString());
       Check("사람이 읽는 전체 기록 파일(boothunt-journal.log)이 남음", File.Exists(Path.Combine(dir, "boothunt-journal.log")) && File.ReadAllText(Path.Combine(dir, "boothunt-journal.log")).Contains("직접")); }
+    Console.WriteLine("시나리오 S: 용량 분석 — 가짜 C 드라이브에서 원인 찾기와 정리");
+    { var rt = Path.Combine(root, "disk"); string D(params string[] p) { var x = Path.Combine(new[] { rt }.Concat(p).ToArray()); return x; }
+      void Big(string path, long len, int ageDays = 0) { Directory.CreateDirectory(Path.GetDirectoryName(path)); using (var fs = File.Create(path)) fs.SetLength(len); if (ageDays > 0) File.SetLastWriteTime(path, DateTime.Now.AddDays(-ageDays)); }
+      long MB = 1024L * 1024;
+      Big(D("hiberfil.sys"), 3000 * MB); Big(D("pagefile.sys"), 2000 * MB); Big(D("Windows.old", "x", "a.bin"), 300 * MB);
+      Big(D("Windows", "MEMORY.DMP"), 400 * MB);
+      Big(D("Users", "me", "Downloads", "old-setup.exe"), 120 * MB, 100); Big(D("Users", "me", "Downloads", "new-setup.exe"), 120 * MB, 2); Big(D("Users", "me", "Downloads", "small-old.exe"), 5 * MB, 200);
+      Big(D("Users", "me", "Documents", "big.bin"), 700 * MB);
+      Big(D("Users", "me", "AppData", "Local", "npm-cache", "a"), 800 * MB); Big(D("Users", "me", "AppData", "Local", "Docker", "d.vhdx"), 900 * MB); Big(D("Users", "me", "AppData", "Local", "Temp", "t"), 1000 * MB);
+      Big(D("Users", "me", "AppData", "Local", "SomeChat", "cache.db"), 750 * MB);
+      Big(D("Program Files", "BigApp", "b.dll"), 800 * MB);
+      var roots = new SpaceRoots { Drive = rt, Windows = D("Windows"), Profile = D("Users", "me"), Local = D("Users", "me", "AppData", "Local"), Roaming = D("Users", "me", "AppData", "Roaming"), ProgramData = D("ProgramData"), ProgramFiles = D("Program Files"), ProgramFilesX86 = D("Program Files (x86)") };
+      var sd = new SpaceDoctor(roots); var recycled = new List<string>(); sd.Recycle = p => { recycled.Add(p); return true; }; sd.RamBytes = () => 8L * 1024 * 1024 * 1024;
+      var rep = sd.AnalyzeAsync(500 * MB, null, CancellationToken.None).GetAwaiter().GetResult();
+      SpaceFinding F(string id) => rep.Items.FirstOrDefault(i => i.Id == id || i.Id.StartsWith(id));
+      Check("절전 파일을 'Windows 설정'으로 찾고 끄기를 제안", F("hiber") is { Verdict: "설정 바꾸기", CanFix: true } h1 && h1.Size == 3000 * MB);
+      Check("가상 메모리는 작으면 그대로 두라고 안내 (고치기 없음)", F("pagefile") is { Verdict: "건드리지 마세요", CanFix: false });
+      Check("이전 Windows(Windows.old) → 확인 후, 소유권 가져와 지우기 제안", F("winold") is { Verdict: "확인 후", CanFix: true });
+      Check("오류 덤프 → 지워도 됨", F("dump") is { Verdict: "지워도 됨", CanFix: true });
+      Check("다운로드: 오래된 큰 설치 파일 1개만 (새 파일·작은 파일 제외), 휴지통 제안", F("dl") is { } dl && dl.Files.Count == 1 && dl.Files[0].EndsWith("old-setup.exe") && dl.Verdict == "지워도 됨");
+      Check("내 문서는 '내 파일' (자동 고치기 없음)", F("my:Documents") is { Verdict: "내 파일", CanFix: false });
+      Check("npm 캐시는 지워도 됨 + 기본 체크", F("cache:") is { Verdict: "지워도 됨", Checked: true } c1 && c1.Path.EndsWith("npm-cache"));
+      Check("Docker 는 확인 후 (자동 삭제 안 함)", rep.Items.FirstOrDefault(i => i.Title.StartsWith("Docker")) is { Verdict: "확인 후", CanFix: false });
+      Check("모르는 앱 데이터는 확인 후 + 직접 지우지 말라는 안내", rep.Items.FirstOrDefault(i => i.Title.StartsWith("SomeChat")) is { Verdict: "확인 후", CanFix: false } sc && sc.Why.Contains("직접 지우면"));
+      Check("Temp 폴더는 임시 파일 정리가 맡으므로 중복으로 안 보임", !rep.Items.Any(i => i.Title.StartsWith("Temp")));
+      Check("설치된 앱은 '프로그램 지우기'를 안내", rep.Items.FirstOrDefault(i => i.Group == "설치된 앱") is { } pa && pa.Why.Contains("프로그램 지우기"));
+      Check("임시 파일 합계가 있으면 '임시 파일' 항목 (기본 체크)", F("junk") is { Checked: true, Verdict: "지워도 됨" });
+      Check("'지워도 됨'이 위쪽에 정렬", rep.Items[0].Verdict == "지워도 됨");
+      Check("요약·복사용 글에 핵심이 있음", rep.Summary.Contains("바로 지워도 되는") && rep.ToText().Contains("[Windows 설정]") && rep.ToText().Contains("절전"));
+      Console.WriteLine("  요약: " + rep.Summary); Console.WriteLine("  " + rep.Breakdown);
+      // 고치기
+      Shell.Calls.Clear();
+      var fh = sd.FixAsync(F("hiber")).GetAwaiter().GetResult();
+      Check("절전 파일 끄기 = powercfg /h off", Shell.Calls.Contains("powercfg.exe /h off") && fh.freed == 3000 * MB, fh.msg);
+      var fd = sd.FixAsync(F("dl")).GetAwaiter().GetResult();
+      Check("설치 파일은 휴지통으로만 (1개)", recycled.Count == 1 && recycled[0].EndsWith("old-setup.exe") && fd.freed == 120 * MB);
+      var fdump = sd.FixAsync(F("dump")).GetAwaiter().GetResult();
+      Check("덤프 파일 삭제", !File.Exists(D("Windows", "MEMORY.DMP")) && fdump.freed == 400 * MB, fdump.msg);
+      var fc = sd.FixAsync(F("cache:")).GetAwaiter().GetResult();
+      Check("캐시 비우기 후 폴더 크기 0, 다른 앱 데이터는 그대로", SpaceDoctor.DirSize(D("Users", "me", "AppData", "Local", "npm-cache")) == 0 && File.Exists(D("Users", "me", "AppData", "Local", "Docker", "d.vhdx")), fc.msg);
+      Shell.Calls.Clear(); sd.FixAsync(F("winold")).GetAwaiter().GetResult();
+      Check("이전 Windows 지우기 = takeown → icacls → rd 순서", Shell.Calls.Count >= 3 && Shell.Calls[0].StartsWith("takeown.exe") && Shell.Calls[1].StartsWith("icacls.exe") && Shell.Calls[2].Contains("rd /s /q"), string.Join(" | ", Shell.Calls));
+      Check("고치기 없는 항목은 아무것도 안 함", sd.FixAsync(F("my:Documents")).GetAwaiter().GetResult().freed == 0 && File.Exists(D("Users", "me", "Documents", "big.bin")));
+      var (u1, m1) = SpaceDoctor.ParseShadow("For volume: (C:)\n   Used Shadow Copy Storage space: 12.5 GB (5%)\n   Allocated Shadow Copy Storage space: 13.1 GB (5%)\n   Maximum Shadow Copy Storage space: 23.7 GB (10%)");
+      Check("vssadmin 영어 출력 해석 (사용 12.5GB · 최대 23.7GB)", Math.Abs(u1 - 12.5 * 1024 * 1024 * 1024) < 1024 * 1024 && Math.Abs(m1 - 23.7 * 1024 * 1024 * 1024) < 1024 * 1024);
+      var (u2, m2) = SpaceDoctor.ParseShadow("볼륨: (C:)\n   사용된 섀도 복사본 저장소 공간: 3.5 GB (1%)\n   할당된 섀도 복사본 저장소 공간: 4 GB (2%)\n   최대 섀도 복사본 저장소 공간: 24 GB (10%)");
+      Check("한국어 출력에서도 최대값 해석 (24GB)", m2 == 24L * 1024 * 1024 * 1024, $"{u2}/{m2}");
+      Check("빈 출력은 0", SpaceDoctor.ParseShadow("") == (0, 0)); }
     Console.WriteLine("시나리오 J: 자동 재시작 취소 / 한도");
     { var (h, _, _) = Setup(Path.Combine(root, "j")); var b = Load(h); b.State.Auto = true; b.State.TestBoot = DateTime.Now;
       b.DecideAsync(false).GetAwaiter().GetResult();
