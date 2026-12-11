@@ -18,7 +18,7 @@ public sealed class AutoLogonService
     static string StatePath => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), AppInfo.InternalName, "local", "autologon.json");
 
     /// <summary>비밀번호가 아닌 것만 저장 (원래 값 되돌리기용). 이 PC 안에만 둠</summary>
-    sealed class Saved { public bool Managed { get; set; } public DateTime SetAt { get; set; } public Dictionary<string, string> Prev { get; set; } = new(); }
+    sealed class Saved { public int? Hello { get; set; } public bool Managed { get; set; } public DateTime SetAt { get; set; } public Dictionary<string, string> Prev { get; set; } = new(); }
 
     Saved Load() { try { if (File.Exists(StatePath)) return JsonSerializer.Deserialize<Saved>(File.ReadAllText(StatePath)) ?? new(); } catch { } return new(); }
     void Store(Saved s) { try { Directory.CreateDirectory(Path.GetDirectoryName(StatePath)); File.WriteAllText(StatePath, JsonSerializer.Serialize(s)); } catch { } }
@@ -33,18 +33,14 @@ public sealed class AutoLogonService
         get { try { using var k = Registry.LocalMachine.OpenSubKey(Winlogon); return !Managed && Convert.ToString(k?.GetValue("AutoAdminLogon")) == "1"; } catch { return false; } }
     }
 
-    /// <summary>자동 로그인이 안 되는 PC 인지 (Windows Hello 만 쓰는 Microsoft 계정 등). 안 되면 이유, 되면 null</summary>
-    public string Blocker()
-    {
-        try
-        {
-            using var k = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion\PasswordLess\Device");
-            if (k?.GetValue("DevicePasswordLessBuildVersion") is int v && v != 0)
-                return "이 PC 는 'Microsoft 계정에 Windows Hello 로그인만 허용'이 켜져 있어 자동 로그인이 안 됩니다. 설정 > 계정 > 로그인 옵션에서 '보안 강화를 위해 이 디바이스에서 Microsoft 계정에 Windows Hello 로그인만 허용'을 끈 뒤 다시 눌러 주세요 (PC Care 가 대신 바꾸지는 않습니다).";
-        }
-        catch { }
-        return null;
-    }
+    const string HelloKey = @"SOFTWARE\Microsoft\Windows NT\CurrentVersion\PasswordLess\Device";
+    const string HelloValue = "DevicePasswordLessBuildVersion";
+
+    /// <summary>
+    /// 시작 전에 막히는 이유가 있으면 알림, 없으면 null.
+    /// 'Microsoft 계정에 Windows Hello 로그인만 허용'(설정 화면에서 스위치가 숨겨진 PC 가 많음)은 Enable 이 잠시 0 으로 바꿨다가 Clear 가 원래 값으로 되돌림
+    /// </summary>
+    public string Blocker() => null;
 
     [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool LogonUser(string user, string domain, string pwd, int type, int provider, out IntPtr token);
     [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
@@ -74,7 +70,9 @@ public sealed class AutoLogonService
             var saved = new Saved { Managed = true, SetAt = DateTime.Now };
             using var k = Registry.LocalMachine.OpenSubKey(Winlogon, true) ?? throw new InvalidOperationException("Winlogon 키를 열 수 없음");
             foreach (var n in Keys) saved.Prev[n] = k.GetValue(n) is { } o ? Convert.ToString(o) : null;
-            Store(saved); // 값을 바꾸기 전에 원래 값부터 저장 (도중에 끊겨도 되돌릴 수 있게)
+            using (var hk = Registry.LocalMachine.OpenSubKey(HelloKey, true)) if (hk?.GetValue(HelloValue) is int hv && hv != 0) saved.Hello = hv;
+            Store(saved);
+            if (saved.Hello != null) { using var hk = Registry.LocalMachine.OpenSubKey(HelloKey, true); hk.SetValue(HelloValue, 0, RegistryValueKind.DWord); } // Hello 전용 로그인 잠시 끔 // 값을 바꾸기 전에 원래 값부터 저장 (도중에 끊겨도 되돌릴 수 있게)
             if (!StoreSecret(password)) { Clear(); return (false, "Windows 보안 저장소에 쓰지 못했습니다. 관리자 권한으로 실행했는지 확인하세요."); }
             k.SetValue("AutoAdminLogon", "1", RegistryValueKind.String);
             k.SetValue("DefaultUserName", Environment.UserName, RegistryValueKind.String);
@@ -104,6 +102,11 @@ public sealed class AutoLogonService
             else ok = false;
         }
         catch { ok = false; }
+        if (s.Hello is int hello)
+        {
+            try { using var hk = Registry.LocalMachine.OpenSubKey(HelloKey, true); if (hk != null) hk.SetValue(HelloValue, hello, RegistryValueKind.DWord); else ok = false; }
+            catch { ok = false; }
+        }
         if (ok) { try { File.Delete(StatePath); } catch { } }
         return ok;
     }
